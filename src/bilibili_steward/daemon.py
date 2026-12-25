@@ -1,0 +1,367 @@
+"""Zero-token deterministic publishing daemon for Bilibili longform channels."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import shutil
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from .biliup_runner import BiliupRunner
+from .providers import TaskProvider
+from .scheduler import (
+    CST,
+    check_rate_guard,
+    find_next_open_slot,
+    in_allowed_hours,
+    parse_allowed_hours,
+    select_next_candidate,
+    select_pin_eligible,
+    summarize_published_bindings,
+)
+
+
+def _now_cst() -> dt.datetime:
+    return dt.datetime.now(CST)
+
+
+class _LeaseHeartbeater:
+    def __init__(self, provider: TaskProvider, lease: dict[str, Any], worker_node: str, interval_sec: float = 90.0) -> None:
+        self._provider = provider
+        self._lease = lease
+        self._worker_node = worker_node
+        self._interval = interval_sec
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self) -> "_LeaseHeartbeater":
+        def _loop() -> None:
+            while not self._stop.wait(self._interval):
+                try:
+                    self._provider.heartbeat_lease(self._lease, worker_node=self._worker_node, extend_sec=600)
+                except Exception:
+                    pass
+
+        self._thread = threading.Thread(target=_loop, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+
+
+class BilibiliStewardDaemon:
+    """Runs single deterministic tick or continuous keep-alive loop."""
+
+    def __init__(
+        self,
+        *,
+        provider: TaskProvider,
+        runner: BiliupRunner,
+        account_id: str,
+        worker_node: str = "pub-bili",
+        state_dir: Path,
+        allowed_hours_spec: str = "9-22",
+        slot_hour: int = 18,
+        slot_minute: int = 0,
+        max_submissions_per_24h: int = 8,
+        min_interval_minutes: float = 25.0,
+        cooldown_on_risk_sec: int = 3600 * 6,
+        metrics_interval_sec: int = 3600 * 6,
+        line: str = "",
+        submit: str = "",
+    ) -> None:
+        self.provider = provider
+        self.runner = runner
+        self.account_id = account_id
+        self.worker_node = worker_node
+        self.state_dir = state_dir
+        self.scratch_dir = state_dir / "stage"
+        self.metrics_path = state_dir / "metrics_snapshot.json"
+        self.allowed_hours = parse_allowed_hours(allowed_hours_spec)
+        self.slot_hour = int(slot_hour)
+        self.slot_minute = int(slot_minute)
+        self.max_submissions_per_24h = int(max_submissions_per_24h)
+        self.min_interval_minutes = float(min_interval_minutes)
+        self.cooldown_on_risk_sec = int(cooldown_on_risk_sec)
+        self.metrics_interval_sec = int(metrics_interval_sec)
+        self.line = line
+        self.submit = submit
+        self.cooldown_until: dt.datetime | None = None
+        self._last_metrics_ts: float = 0.0
+        self.publishes_verified_in_session = 0
+        self.pins_verified_in_session = 0
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.scratch_dir.mkdir(parents=True, exist_ok=True)
+
+    def _sync_metrics_if_due(self, *, force: bool = False) -> bool:
+        now_m = time.monotonic()
+        if not force and (now_m - self._last_metrics_ts) < self.metrics_interval_sec:
+            return False
+        res = self.runner.fetch_analytics_overview()
+        snap = {
+            "schema": "bilibili_steward.metrics.v1",
+            "account_id": self.account_id,
+            "captured_at": _now_cst().isoformat(timespec="seconds"),
+            "ok": bool(res.get("ok")),
+            "overview": res.get("overview") or {},
+        }
+        tmp = self.metrics_path.with_name(f".{self.metrics_path.name}.tmp.{os.getpid()}")
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(json.dumps(snap, ensure_ascii=False, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, self.metrics_path)
+        self._last_metrics_ts = now_m
+        return bool(res.get("ok"))
+
+    def run_pin_pending(self, *, bindings: list[dict[str, Any]] | None = None, now_dt: dt.datetime | None = None) -> dict[str, Any]:
+        now = (now_dt or _now_cst()).astimezone(CST)
+        rows = bindings if bindings is not None else self.provider.list_bindings()
+        eligible = select_pin_eligible(rows, now_dt=now)
+        pinned_items: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        for row in eligible:
+            bvid = str(row.get("note_id") or row.get("bvid") or "").strip()
+            ek = str(row.get("episode_key") or "").strip()
+            existing_rpid = str(row.get("pinned_comment_rpid") or "").strip() or None
+            comment_text = ""
+            if not existing_rpid:
+                manifest = self.provider.fetch_manifest(row)
+                comment_text = str((manifest or {}).get("pinned_sources_comment") or "").strip()
+                if not comment_text:
+                    errors.append({"episode_key": ek, "bvid": bvid, "error": "missing_pinned_sources_comment"})
+                    continue
+
+            def _persist_rpid(new_rpid: str, _ek: str = ek) -> None:
+                self.provider.record_binding_metadata(
+                    {
+                        "episode_key": _ek,
+                        "platform": "bilibili",
+                        "pinned_comment_rpid": new_rpid,
+                        "pinned_comment_status": "posted_unpinned",
+                        "worker_node": self.worker_node,
+                    }
+                )
+
+            res = self.runner.pin_comment(
+                bvid=bvid,
+                comment_text=comment_text,
+                existing_rpid=existing_rpid,
+                on_rpid_created=_persist_rpid,
+            )
+            if res.get("ok"):
+                self.provider.record_binding_metadata(
+                    {
+                        "episode_key": ek,
+                        "platform": "bilibili",
+                        "pinned_comment_rpid": res.get("rpid"),
+                        "pinned_comment_status": res.get("status"),
+                        "worker_node": self.worker_node,
+                    }
+                )
+                pinned_items.append({"episode_key": ek, "bvid": bvid, "rpid": res.get("rpid"), "status": res.get("status")})
+                if res.get("pinned"):
+                    self.pins_verified_in_session += 1
+            else:
+                errors.append({"episode_key": ek, "bvid": bvid, "error": res.get("error")})
+        return {"eligible": len(eligible), "pinned": pinned_items, "errors": errors}
+
+    def run_once(self, *, now_dt: dt.datetime | None = None, dry_run: bool = False) -> dict[str, Any]:
+        now = (now_dt or _now_cst()).astimezone(CST)
+        outbox_stats = self.provider.flush_outbox() if not dry_run else {"delivered": 0, "retried": 0, "failed_permanent": 0, "skipped": 1}
+        bindings = self.provider.list_bindings()
+        stats = summarize_published_bindings(bindings)
+        candidates = self.provider.peek_candidates(action_kinds=["publish_new"], limit=64)
+        plan = select_next_candidate(candidates, latest_pillar=stats["latest_pillar"])
+        next_slot = find_next_open_slot(
+            stats["occupied_dates"],
+            now_dt=now,
+            slot_hour=self.slot_hour,
+            slot_minute=self.slot_minute,
+        )
+
+        pin_summary: dict[str, Any] = {"eligible": 0, "pinned": [], "errors": []}
+        if not dry_run:
+            pin_summary = self.run_pin_pending(bindings=bindings, now_dt=now)
+            if pin_summary["pinned"]:
+                self._sync_metrics_if_due(force=True)
+            else:
+                self._sync_metrics_if_due(force=False)
+
+        publish_result: dict[str, Any] = {"action": "skipped", "reason": "none"}
+        cooldown_active = bool(self.cooldown_until is not None and now < self.cooldown_until)
+        ok_rate, rate_reason, rate_meta = check_rate_guard(
+            bindings,
+            now_dt=now,
+            target_public_dt=next_slot,
+            max_submissions_per_24h=self.max_submissions_per_24h,
+            min_interval_minutes=self.min_interval_minutes,
+        )
+
+        if cooldown_active:
+            publish_result = {
+                "action": "skipped",
+                "reason": f"cooldown_until:{self.cooldown_until.isoformat(timespec='seconds')}",
+            }
+        elif not in_allowed_hours(now, self.allowed_hours):
+            publish_result = {"action": "skipped", "reason": f"outside_allowed_hours:{now.hour}"}
+        elif next_slot is None:
+            publish_result = {"action": "skipped", "reason": "window_15d_full"}
+        elif not ok_rate:
+            publish_result = {"action": "skipped", "reason": f"rate_guard:{rate_reason}"}
+        elif plan["selected"] is None:
+            publish_result = {"action": "skipped", "reason": "queue_idle"}
+        elif dry_run:
+            publish_result = {
+                "action": "would_publish",
+                "episode_key": plan["selected"]["episode_key"],
+                "item_id": plan["selected"]["item_id"],
+                "pillar_id": plan["selected"]["pillar_id"],
+                "target_dtime": next_slot.isoformat(timespec="seconds"),
+            }
+        else:
+            publish_result = self._execute_publish(plan["selected"], next_slot, now)
+
+        summary = {
+            "ts": now.isoformat(timespec="seconds"),
+            "provider": self.provider.name,
+            "account_id": self.account_id,
+            "worker_node": self.worker_node,
+            "outbox_pending": self.provider.pending_outbox_count(),
+            "outbox_flush": outbox_stats,
+            "published_total": len(bindings),
+            "latest_occupied_date": stats["latest_occupied_date"].isoformat() if stats["latest_occupied_date"] else None,
+            "next_open_slot": next_slot.isoformat(timespec="seconds") if next_slot else None,
+            "queue_eligible": plan["eligible_count"],
+            "by_pillar_counts": plan["by_pillar_counts"],
+            "rate_guard": {"ok": ok_rate, "reason": rate_reason, **rate_meta},
+            "cooldown_state": "cooling" if cooldown_active else "ready",
+            "cooldown_until": self.cooldown_until.isoformat(timespec="seconds") if self.cooldown_until else None,
+            "publishes_verified_in_session": self.publishes_verified_in_session,
+            "pins_verified_in_session": self.pins_verified_in_session,
+            "pin_summary": pin_summary,
+            "publish_result": publish_result,
+        }
+        if not dry_run:
+            self.provider.send_node_heartbeat(
+                worker_node=self.worker_node,
+                slots={
+                    "provider": self.provider.name,
+                    "account_id": self.account_id,
+                    "platform": "bilibili",
+                    "rolling_24h": f"{rate_meta['rolling_24h_submissions']}/{self.max_submissions_per_24h}",
+                    "queue_eligible": plan["eligible_count"],
+                    "latest_occupied_date": summary["latest_occupied_date"],
+                    "cooldown_state": summary["cooldown_state"],
+                    "outbox_pending": summary["outbox_pending"],
+                },
+                status="degraded" if cooldown_active else "online",
+            )
+        return summary
+
+    def _execute_publish(self, cand: dict[str, Any], next_slot: dt.datetime, now: dt.datetime) -> dict[str, Any]:
+        lease = self.provider.claim_item(cand, worker_node=self.worker_node, ttl_sec=1200)
+        if lease is None:
+            return {"action": "skipped", "reason": "claim_contended_or_blocked", "episode_key": cand["episode_key"]}
+
+        stage_dir: Path | None = None
+        try:
+            with _LeaseHeartbeater(self.provider, lease, self.worker_node):
+                manifest = self.provider.fetch_manifest(lease)
+                if not manifest:
+                    self.provider.release_lease(lease, reason="manifest_fetch_failed")
+                    return {"action": "failed", "reason": "manifest_fetch_failed", "episode_key": lease["episode_key"]}
+                mat = self.provider.materialize_media(lease, manifest, self.scratch_dir)
+                if not mat.get("ok"):
+                    self.provider.release_lease(lease, reason=str(mat.get("error") or "materialize_failed"))
+                    return {"action": "failed", "reason": mat.get("error"), "episode_key": lease["episode_key"]}
+                stage_dir = mat.get("stage_dir") if mat.get("cleanup") else None
+
+                dtime_ts = int(next_slot.timestamp())
+                up = self.runner.upload_video(
+                    video_path=Path(mat["video_path"]),
+                    cover_path=Path(mat["cover_path"]),
+                    title=str(manifest["title"]),
+                    desc=str(manifest["desc"]),
+                    dynamic=str(manifest.get("dynamic") or ""),
+                    tags=list(manifest.get("tags") or []),
+                    tid=int(manifest["tid"]),
+                    copyright_flag=int(manifest.get("copyright", 1)),
+                    dtime_ts=dtime_ts,
+                    line=self.line,
+                    submit=self.submit,
+                )
+                if not up.get("ok"):
+                    if up.get("is_rate_limit") or up.get("is_auth_error"):
+                        self.cooldown_until = now + dt.timedelta(seconds=self.cooldown_on_risk_sec)
+                    self.provider.release_lease(lease, reason=f"biliup_{up.get('error_code')}:{up.get('error', '')[:120]}")
+                    return {
+                        "action": "failed",
+                        "episode_key": lease["episode_key"],
+                        "error_code": up.get("error_code"),
+                        "is_rate_limit": up.get("is_rate_limit"),
+                        "is_auth_error": up.get("is_auth_error"),
+                        "error": up.get("error"),
+                    }
+
+                bvid = str(up.get("bvid") or "").strip()
+                pub_at = _now_cst().isoformat(timespec="seconds")
+                sched_iso = next_slot.isoformat(timespec="seconds")
+                self.provider.record_publish_ack(
+                    {
+                        "idempotency_key": f"bili:{lease['episode_key']}:{bvid}",
+                        "lease_id": lease.get("lease_id"),
+                        "claim_token": lease.get("claim_token"),
+                        "episode_key": lease["episode_key"],
+                        "platform": "bilibili",
+                        "account_id": self.account_id,
+                        "action_kind": "publish_new",
+                        "note_id": bvid,
+                        "live_state": "published",
+                        "live_video_sha256": mat.get("video_sha256"),
+                        "live_cover_sha256": mat.get("cover_sha256"),
+                        "published_at": pub_at,
+                        "scheduled_publish_at": sched_iso,
+                        "worker_node": self.worker_node,
+                    }
+                )
+                self.publishes_verified_in_session += 1
+                return {
+                    "action": "published",
+                    "episode_key": lease["episode_key"],
+                    "bvid": bvid,
+                    "scheduled_publish_at": sched_iso,
+                    "pillar_id": cand.get("pillar_id"),
+                }
+        except Exception as exc:
+            try:
+                self.provider.release_lease(lease, reason=f"unexpected:{exc}")
+            except Exception:
+                pass
+            return {"action": "failed", "episode_key": lease["episode_key"], "error": str(exc)[:240]}
+        finally:
+            if stage_dir is not None and stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+
+    def serve_forever(self, *, poll_interval_sec: float = 60.0) -> int:
+        while True:
+            try:
+                summary = self.run_once(dry_run=False)
+                print(json.dumps(summary, ensure_ascii=False), flush=True)
+            except KeyboardInterrupt:
+                return 0
+            except Exception as exc:
+                print(
+                    json.dumps(
+                        {"ts": _now_cst().isoformat(timespec="seconds"), "ok": False, "error": str(exc)[:400]},
+                        ensure_ascii=False,
+                    ),
+                    flush=True,
+                )
+            time.sleep(max(10.0, float(poll_interval_sec)))

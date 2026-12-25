@@ -1,0 +1,173 @@
+"""Unit tests for bilibili-steward scheduler, outbox, runner, and daemon."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from bilibili_steward.biliup_runner import BiliupRunner
+from bilibili_steward.daemon import BilibiliStewardDaemon
+from bilibili_steward.outbox import StewardOutbox
+from bilibili_steward.providers import LocalQueueTaskProvider
+from bilibili_steward.scheduler import (
+    CST,
+    check_rate_guard,
+    find_next_open_slot,
+    select_next_candidate,
+    select_pin_eligible,
+)
+
+
+class _FakeHub:
+    def __init__(self, fail_first: bool = False) -> None:
+        self.configured = True
+        self.fail_first = fail_first
+        self.calls: list[tuple[str, dict]] = []
+
+    def post_json(self, path: str, payload: dict) -> tuple[int, dict]:
+        self.calls.append((path, payload))
+        if self.fail_first:
+            self.fail_first = False
+            return 0, {"ok": False, "error": "network_down"}
+        return 200, {"ok": True}
+
+
+class TestBilibiliSteward(unittest.TestCase):
+    def test_slot_window_and_rolling_24h_guard(self) -> None:
+        now = dt.datetime(2026, 12, 26, 19, 0, tzinfo=CST)
+        occupied = {dt.date(2026, 12, 24) + dt.timedelta(days=i) for i in range(17)}
+        slot = find_next_open_slot(occupied, now_dt=now)
+        self.assertIsNotNone(slot)
+        self.assertEqual(slot.isoformat(timespec="seconds"), "2027-01-10T18:00:00+08:00")
+        self.assertIsNone(find_next_open_slot(occupied | {dt.date(2027, 1, 10)}, now_dt=now))
+
+        bindings = [
+            {
+                "live_state": "published",
+                "published_at": (now - dt.timedelta(hours=i + 1)).isoformat(timespec="seconds"),
+                "scheduled_publish_at": (dt.datetime(2027, 1, 1 + i, 18, 0, tzinfo=CST)).isoformat(timespec="seconds"),
+            }
+            for i in range(8)
+        ]
+        ok, reason, meta = check_rate_guard(bindings, now_dt=now, max_submissions_per_24h=8)
+        self.assertFalse(ok)
+        self.assertIn("rolling_24h_submission_cap_reached", reason)
+        self.assertEqual(meta["rolling_24h_submissions"], 8)
+
+    def test_round_robin_pillars_and_native_priority(self) -> None:
+        cands = [
+            {"item_id": "bili_019_linguistic_s02"},
+            {"item_id": "bili_018_linguistic_s01"},
+            {"item_id": "bili_042_modern_pseudomyths_s01"},
+            {"item_id": "native_001_history_of_timekeeping_30m", "composition_mode": "bilibili_native"},
+            {"item_id": "bili_050_financial_ledger_s01"},
+            {"item_id": "bili_028_americas_myth_s01"},
+        ]
+        p1 = select_next_candidate(cands, latest_pillar="P3_myth_civilization")
+        self.assertEqual(p1["selected"]["item_id"], "bili_018_linguistic_s01")
+        p2 = select_next_candidate(
+            [c for c in cands if c["item_id"] != "bili_018_linguistic_s01"],
+            latest_pillar="P1_language_fieldwork",
+        )
+        self.assertEqual(p2["selected"]["item_id"], "native_001_history_of_timekeeping_30m")
+
+    def test_pin_eligible_and_idempotent_rpid_reuse(self) -> None:
+        now = dt.datetime(2026, 12, 25, 18, 10, tzinfo=CST)
+        bindings = [
+            {"episode_key": "a", "live_state": "published", "note_id": "BV111", "pinned_comment_status": "pinned"},
+            {"episode_key": "b", "live_state": "published", "note_id": "BV222", "scheduled_publish_at": "2026-12-25T18:05:00+08:00"},
+            {"episode_key": "c", "live_state": "published", "note_id": "BV333", "scheduled_publish_at": "2026-12-25T18:00:00+08:00"},
+        ]
+        self.assertEqual([x["episode_key"] for x in select_pin_eligible(bindings, now_dt=now)], ["c"])
+
+        calls: list[list[str]] = []
+
+        def _fake_run(cmd: list[str], **_kw) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"success": true}', stderr="")
+
+        runner = BiliupRunner(biliup_bin="biliup", cookie_file="/tmp/none.json", pin_initial_delay_sec=0, pin_retry_delay_sec=0)
+        with mock.patch("bilibili_steward.biliup_runner.subprocess.run", side_effect=_fake_run):
+            res = runner.pin_comment(bvid="BV333", comment_text="refs", existing_rpid="12345678")
+        self.assertTrue(res["pinned"])
+        self.assertTrue(res["reused_existing_rpid"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][3:5], ["comment", "top"])
+
+    def test_outbox_crash_safe_retry_and_dedupe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            hub = _FakeHub(fail_first=True)
+            ob = StewardOutbox(Path(td) / "outbox.sqlite", hub)  # type: ignore[arg-type]
+            try:
+                r1 = ob.enqueue_and_flush(idempotency_key="k1", route="/v1/live-bindings/ack", payload={"a": 1})
+                self.assertEqual(r1["retried"], 1)
+                self.assertEqual(ob.pending_count(), 1)
+                r2 = ob.flush_pending(ignore_retry_schedule=True)
+                self.assertEqual(r2["delivered"], 1)
+                self.assertEqual(ob.pending_count(), 0)
+                # Duplicate key is ignored
+                ob.enqueue(idempotency_key="k1", route="/v1/live-bindings/ack", payload={"a": 2})
+                self.assertEqual(ob.pending_count(), 0)
+            finally:
+                ob.close()
+
+    def test_local_queue_daemon_end_to_end_and_risk_cooldown(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vid = root / "v.mp4"
+            cov = root / "c.jpg"
+            man = root / "manifest.json"
+            q = root / "queue.json"
+            vid.write_bytes(b"v")
+            cov.write_bytes(b"c")
+            man.write_text(
+                json.dumps({"title": "Demo", "desc": "D", "dynamic": "Dyn", "tags": ["t"], "tid": 228, "copyright": 1}),
+                encoding="utf-8",
+            )
+            q.write_text(
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "work_id": "bili_018_linguistic_s01",
+                                "episode_key": "demo:bili:bili_018",
+                                "live_state": "unpublished",
+                                "publish_approved": True,
+                                "video_path": str(vid),
+                                "cover_path": str(cov),
+                                "manifest_path": str(man),
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            prov = LocalQueueTaskProvider(q)
+            runner = BiliupRunner(biliup_bin="biliup", cookie_file="/tmp/none.json")
+            daemon = BilibiliStewardDaemon(
+                provider=prov,
+                runner=runner,
+                account_id="demo",
+                state_dir=root / "state",
+                allowed_hours_spec="0-24",
+            )
+            with mock.patch.object(
+                runner,
+                "upload_video",
+                return_value={"ok": False, "error_code": "21566", "is_rate_limit": True, "is_auth_error": False, "error": "too frequent"},
+            ), mock.patch.object(runner, "fetch_analytics_overview", return_value={"ok": True, "overview": {}}):
+                s1 = daemon.run_once(now_dt=dt.datetime(2026, 12, 26, 19, 0, tzinfo=CST))
+            self.assertEqual(s1["publish_result"]["error_code"], "21566")
+            self.assertIsNotNone(daemon.cooldown_until)
+
+            # Second tick inside cooldown skips upload cleanly
+            s2 = daemon.run_once(now_dt=dt.datetime(2026, 12, 26, 19, 5, tzinfo=CST))
+            self.assertTrue(str(s2["publish_result"]["reason"]).startswith("cooldown_until:"))
+
+
+if __name__ == "__main__":
+    unittest.main()

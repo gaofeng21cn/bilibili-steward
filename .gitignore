@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+
+# Local runtime state & secrets (NEVER commit)
+cookies.json
+*.cookie*
+*.token
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.log
+.env
+.env.*
+runtime/
+state/
+tmp/
+.DS_Store
