@@ -23,10 +23,14 @@ python3 -m pip install -e .
 # Standalone local queue status
 bili-ops status --provider local-queue --queue ./queue.json --cookie-file ./cookies.json
 
-# Connected to Content Matrix HTTP hub
+# Connected to Content Matrix HTTP hub (single account)
 bili-ops status --provider matrix-http --account <account_id> --cookie-file ./cookies.json
 bili-ops plan   --provider matrix-http --account <account_id>
 bili-ops daemon --provider matrix-http --account <account_id> --worker-node pub-bili --cookie-file ./cookies.json
+
+# Multi-account unified supervisor (discovers platforms.bilibili; keeps enabled=false accounts in standby)
+bili-ops status --accounts auto --accounts-root /path/to/accounts
+bili-ops daemon --accounts auto --accounts-root /path/to/accounts --worker-node pub-bili
 ```
 
 ## Environment Variables
