@@ -44,6 +44,8 @@ class TaskProvider(Protocol):
 
     def send_node_heartbeat(self, *, worker_node: str, slots: dict[str, Any], status: str = "online") -> None: ...
 
+    def push_metrics_snapshot(self, *, account_id: str, snapshot: dict[str, Any], platform: str = "bilibili") -> bool: ...
+
 
 class LocalQueueTaskProvider:
     """Standalone JSON queue provider with zero dependency on `:18950`."""
@@ -158,6 +160,9 @@ class LocalQueueTaskProvider:
 
     def send_node_heartbeat(self, *, worker_node: str, slots: dict[str, Any], status: str = "online") -> None:
         return
+
+    def push_metrics_snapshot(self, *, account_id: str, snapshot: dict[str, Any], platform: str = "bilibili") -> bool:
+        return False
 
 
 class MatrixHttpTaskProvider:
@@ -360,3 +365,16 @@ class MatrixHttpTaskProvider:
             slots=slots,
             status=status,
         )
+
+    def push_metrics_snapshot(self, *, account_id: str, snapshot: dict[str, Any], platform: str = "bilibili") -> bool:
+        if not self.hub.configured:
+            return False
+        code, resp = self.hub.post_json(
+            "/v1/metrics/snapshot",
+            {
+                "account_id": str(account_id or self.account_id).strip(),
+                "platform": str(platform or "bilibili").strip(),
+                "snapshot": snapshot,
+            },
+        )
+        return code == 200 and bool(resp.get("ok"))
