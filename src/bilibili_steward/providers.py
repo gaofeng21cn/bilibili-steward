@@ -33,6 +33,7 @@ class TaskProvider(Protocol):
         manifest: dict[str, Any],
         scratch_dir: Path,
         *,
+        include_video: bool = True,
         include_cover: bool = True,
     ) -> dict[str, Any]: ...
 
@@ -123,21 +124,20 @@ class LocalQueueTaskProvider:
         manifest: dict[str, Any],
         scratch_dir: Path,
         *,
+        include_video: bool = True,
         include_cover: bool = True,
     ) -> dict[str, Any]:
         inp = item.get("input_payload") or {}
         vid = str(inp.get("video_path") or "")
         cov = str(inp.get("cover_path") or "")
-        if not vid or (include_cover and not cov):
+        if (include_video and not vid) or (include_cover and not cov):
             return {"ok": False, "error": "local_queue_missing_media_paths"}
-        if not Path(vid).is_file() or (include_cover and not Path(cov).is_file()):
+        if (include_video and not Path(vid).is_file()) or (include_cover and not Path(cov).is_file()):
             return {"ok": False, "error": "local_queue_media_file_missing"}
-        res: dict[str, Any] = {
-            "ok": True,
-            "video_path": Path(vid),
-            "video_sha256": str(inp.get("video_sha256") or ""),
-            "cleanup": False,
-        }
+        res: dict[str, Any] = {"ok": True, "cleanup": False}
+        if include_video:
+            res["video_path"] = Path(vid)
+            res["video_sha256"] = str(inp.get("video_sha256") or "")
         if include_cover:
             res["cover_path"] = Path(cov)
             res["cover_sha256"] = str(inp.get("cover_sha256") or "")
@@ -305,6 +305,7 @@ class MatrixHttpTaskProvider:
         manifest: dict[str, Any],
         scratch_dir: Path,
         *,
+        include_video: bool = True,
         include_cover: bool = True,
     ) -> dict[str, Any]:
         rel_dir = str(
@@ -322,28 +323,31 @@ class MatrixHttpTaskProvider:
                 vid_name = fname
             elif fname.endswith((".jpg", ".jpeg", ".png")) and ("cover" in fname.lower() or "封面" in fname):
                 cov_name = fname
-        if not vid_name or (include_cover and not cov_name):
+        if (include_video and not vid_name) or (include_cover and not cov_name):
             return {"ok": False, "error": "manifest_missing_video_or_cover"}
-        vid_sha = str((files.get(vid_name) or {}).get("sha256") or "").strip() or None
+        vid_sha = str((files.get(vid_name) or {}).get("sha256") or "").strip() or None if vid_name else None
         cov_sha = str((files.get(cov_name) or {}).get("sha256") or "").strip() or None if cov_name else None
 
         work_dir = Path(tempfile.mkdtemp(prefix="bili-stage-", dir=str(scratch_dir)))
-        vid_dst = work_dir / vid_name
-        v_res = self.hub.download_artifact_to_file(f"{rel_dir}/{vid_name}", vid_dst, expected_sha256=vid_sha)
-        if not v_res.get("ok"):
-            return {"ok": False, "error": f"video_download_failed:{v_res}"}
         out: dict[str, Any] = {
             "ok": True,
-            "video_path": vid_dst,
-            "video_sha256": v_res["sha256"],
             "stage_dir": work_dir,
             "cleanup": True,
         }
+        vid_dst: Path | None = None
+        if include_video:
+            vid_dst = work_dir / vid_name
+            v_res = self.hub.download_artifact_to_file(f"{rel_dir}/{vid_name}", vid_dst, expected_sha256=vid_sha)
+            if not v_res.get("ok"):
+                return {"ok": False, "error": f"video_download_failed:{v_res}"}
+            out["video_path"] = vid_dst
+            out["video_sha256"] = v_res["sha256"]
         if include_cover:
             cov_dst = work_dir / cov_name
             c_res = self.hub.download_artifact_to_file(f"{rel_dir}/{cov_name}", cov_dst, expected_sha256=cov_sha)
             if not c_res.get("ok"):
-                vid_dst.unlink(missing_ok=True)
+                if vid_dst is not None:
+                    vid_dst.unlink(missing_ok=True)
                 return {"ok": False, "error": f"cover_download_failed:{c_res}"}
             out["cover_path"] = cov_dst
             out["cover_sha256"] = c_res["sha256"]

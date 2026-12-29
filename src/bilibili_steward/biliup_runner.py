@@ -94,6 +94,27 @@ def _load_cookie_header_and_csrf(cookie_file: Path) -> tuple[str, str]:
     return header, csrf
 
 
+def _extract_cover_url(resp_doc: Any, raw_stdout: str = "") -> str:
+    if isinstance(resp_doc, dict):
+        data = resp_doc.get("data")
+        for cand in (
+            resp_doc.get("url"),
+            resp_doc.get("cover_url"),
+            data.get("url") if isinstance(data, dict) else None,
+            data.get("cover_url") if isinstance(data, dict) else None,
+            data if isinstance(data, str) else None,
+        ):
+            s = str(cand or "").strip()
+            if s.startswith(("http://", "https://", "//")):
+                return s
+    m = re.search(
+        r"((?:https?:)?//[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+\.(?:jpe?g|png|webp)(?:\?[^\s\"']*)?)",
+        str(raw_stdout or ""),
+        re.IGNORECASE,
+    )
+    return m.group(1) if m else ""
+
+
 def _extract_uploaded_videos(up_doc: Any) -> list[dict[str, Any]]:
     if isinstance(up_doc, list):
         return [x for x in up_doc if isinstance(x, dict)]
@@ -419,6 +440,86 @@ class BiliupRunner:
             "aid": eff_aid,
             "filename": new_filename,
             "cover_url": eff_cover,
+            "dtime": int(dtime_ts) if dtime_ts is not None else None,
+        }
+
+    def replace_cover(
+        self,
+        *,
+        bvid: str,
+        cover_path: Path,
+        dtime_ts: int | None = None,
+    ) -> dict[str, Any]:
+        """In-place replace cover via `biliup video upload-cover` + `video edit` preserving video P1 and `dtime`."""
+        eff_bvid = str(bvid or "").strip()
+        if not eff_bvid:
+            return {"ok": False, "error_code": "missing_bvid", "is_rate_limit": False, "is_auth_error": False, "error": "missing_bvid"}
+
+        up_r = self._run(
+            ["video", "upload-cover", str(cover_path), "--yes", "--no-interactive", "--json"],
+            timeout=120,
+        )
+        up_doc = parse_json_lenient(up_r.stdout)
+        up_combined = f"{up_r.stdout}\n{up_r.stderr}"
+        up_err_code = classify_error_code(up_combined)
+        if up_r.returncode != 0 or up_doc.get("success") is False:
+            return {
+                "ok": False,
+                "rc": up_r.returncode,
+                "error_code": up_err_code or "upload_cover_failed",
+                "is_rate_limit": bool(up_err_code in RISK_THROTTLE_CODES),
+                "is_auth_error": bool(up_err_code in AUTH_ERROR_CODES),
+                "error": strip_ansi(up_r.stderr or up_r.stdout)[-400:],
+            }
+
+        new_cover_url = _extract_cover_url(up_doc, up_r.stdout)
+        if not new_cover_url:
+            return {
+                "ok": False,
+                "error_code": "cover_url_missing",
+                "is_rate_limit": False,
+                "is_auth_error": False,
+                "error": "upload_cover_response_missing_url",
+            }
+        if new_cover_url.startswith("//"):
+            new_cover_url = "https:" + new_cover_url
+
+        edit_args = ["video", "edit", eff_bvid, "--cover", new_cover_url]
+        if dtime_ts is not None:
+            edit_args.extend(["--dtime", str(int(dtime_ts))])
+        edit_args.extend(["--yes", "--no-interactive", "--json"])
+        ed_r = self._run(edit_args, timeout=90)
+        ed_doc = parse_json_lenient(ed_r.stdout)
+        ed_combined = f"{ed_r.stdout}\n{ed_r.stderr}"
+        ed_err_code = classify_error_code(ed_combined)
+        if ed_r.returncode != 0 or ed_doc.get("success") is False:
+            return {
+                "ok": False,
+                "rc": ed_r.returncode,
+                "error_code": ed_err_code or "video_edit_failed",
+                "is_rate_limit": bool(ed_err_code in RISK_THROTTLE_CODES),
+                "is_auth_error": bool(ed_err_code in AUTH_ERROR_CODES),
+                "error": strip_ansi(ed_r.stderr or ed_r.stdout)[-400:],
+            }
+
+        data_obj = ed_doc.get("data") if isinstance(ed_doc.get("data"), dict) else {}
+        res_obj = data_obj.get("result") if isinstance(data_obj.get("result"), dict) else {}
+        res_code_raw = res_obj.get("code")
+        if res_code_raw not in (None, 0, "0"):
+            resp_code = str(res_code_raw)
+            msg = str(res_obj.get("message") or "")
+            err_code = resp_code if (resp_code in RISK_THROTTLE_CODES or resp_code in AUTH_ERROR_CODES) else classify_error_code(msg)
+            return {
+                "ok": False,
+                "error_code": err_code or resp_code,
+                "is_rate_limit": bool(err_code in RISK_THROTTLE_CODES),
+                "is_auth_error": bool(err_code in AUTH_ERROR_CODES),
+                "error": f"video_edit_code_{resp_code}:{msg[:200]}",
+            }
+        return {
+            "ok": True,
+            "bvid": eff_bvid,
+            "cover_url": new_cover_url,
             "dtime": int(dtime_ts) if dtime_ts is not None else None,
         }
 
