@@ -10,6 +10,11 @@ from typing import Any
 from .biliup_runner import BiliupRunner
 from .daemon import BilibiliStewardDaemon
 from .hub_client import MatrixHubClient
+from .multi_account import (
+    MultiAccountBilibiliSupervisor,
+    default_accounts_root,
+    discover_bilibili_accounts,
+)
 from .outbox import StewardOutbox
 from .providers import LocalQueueTaskProvider, MatrixHttpTaskProvider, TaskProvider
 from .scheduler import (
@@ -47,6 +52,8 @@ def _build_provider(args: argparse.Namespace, state_dir: Path) -> tuple[TaskProv
 def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--provider", choices=["matrix-http", "local-queue"], default="matrix-http")
     p.add_argument("--account", default="default")
+    p.add_argument("--accounts", default="", help="Multi-account mode: 'auto' or comma-separated account IDs")
+    p.add_argument("--accounts-root", default="", help="Directory containing <account_id>/account.json")
     p.add_argument("--channel-id", default="bilibili-longform")
     p.add_argument("--hub-url", default="")
     p.add_argument("--hub-token", default="")
@@ -92,6 +99,49 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     state_dir = Path(args.state_dir).expanduser() if args.state_dir else _default_state_dir()
+    accounts_arg = str(getattr(args, "accounts", "") or "").strip()
+    if accounts_arg and args.cmd != "comments":
+        accts_root = Path(args.accounts_root).expanduser() if args.accounts_root else default_accounts_root()
+        req_list = None if accounts_arg.lower() == "auto" else [x.strip() for x in accounts_arg.split(",") if x.strip()]
+        accts = discover_bilibili_accounts(accts_root, requested=req_list)
+        sup = MultiAccountBilibiliSupervisor(
+            accounts=accts,
+            state_dir=state_dir,
+            worker_node=args.worker_node,
+            biliup_bin=args.biliup_bin,
+            hub_url=args.hub_url or "",
+            hub_token=args.hub_token or "",
+            allowed_hours_spec=args.allowed_hours_cst,
+            slot_hour=args.slot_hour,
+            slot_minute=args.slot_minute,
+            max_submissions_per_24h=args.max_per_24h,
+            min_interval_minutes=args.min_interval_min,
+            line=args.line,
+            submit=args.submit,
+        )
+        try:
+            if args.cmd == "status":
+                print(json.dumps(sup.status_all(), ensure_ascii=False, indent=2))
+                return 0
+            if args.cmd == "plan":
+                print(json.dumps(sup.plan_all(), ensure_ascii=False, indent=2))
+                return 0
+            if args.cmd == "pin-pending":
+                print(json.dumps(sup.pin_pending_all(), ensure_ascii=False, indent=2))
+                return 0
+            if args.cmd == "sync-metrics":
+                res = sup.sync_metrics_all()
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0 if all(a.get("ok", True) for a in res.get("accounts", [])) else 1
+            if args.cmd == "publish-once":
+                print(json.dumps(sup.run_once_all(dry_run=bool(args.dry_run)), ensure_ascii=False, indent=2))
+                return 0
+            if args.cmd == "daemon":
+                return sup.serve_forever(poll_interval_sec=args.poll_interval_sec)
+            return 1
+        finally:
+            sup.close()
+
     provider, outbox = _build_provider(args, state_dir)
     runner = BiliupRunner(biliup_bin=args.biliup_bin, cookie_file=args.cookie_file)
     try:
