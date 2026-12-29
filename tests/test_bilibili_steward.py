@@ -355,6 +355,173 @@ class TestBilibiliSteward(unittest.TestCase):
             s2 = daemon.run_once(now_dt=dt.datetime(2026, 12, 29, 18, 5, tzinfo=CST))
             self.assertTrue(str(s2["swap_result"]["reason"]).startswith("cooldown_until:"))
 
+    def test_runner_replace_cover_branches_and_risk_code(self) -> None:
+        runner = BiliupRunner(biliup_bin="biliup", cookie_file="/tmp/none.json")
+        calls: list[list[str]] = []
+
+        def _fake_live(cmd: list[str], **_kw) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if "upload-cover" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"success": true, "data": {"url": "//i0.hdslb.com/bfs/archive/new.jpg"}}', stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"success": true, "data": {"result": {"code": 0}}}', stderr="")
+
+        with mock.patch("bilibili_steward.biliup_runner.subprocess.run", side_effect=_fake_live):
+            res_live = runner.replace_cover(bvid="BV1COVERLIVE1", cover_path=Path("/tmp/c.jpg"))
+        self.assertTrue(res_live["ok"])
+        self.assertEqual(res_live["cover_url"], "https://i0.hdslb.com/bfs/archive/new.jpg")
+        self.assertNotIn("--dtime", calls[1])
+
+        calls.clear()
+        with mock.patch("bilibili_steward.biliup_runner.subprocess.run", side_effect=_fake_live):
+            res_sched = runner.replace_cover(bvid="BV1COVERSCHD1", cover_path=Path("/tmp/c.jpg"), dtime_ts=1799316000)
+        self.assertTrue(res_sched["ok"])
+        self.assertIn("--dtime", calls[1])
+        self.assertIn("1799316000", calls[1])
+
+        def _fake_risk(cmd: list[str], **_kw) -> subprocess.CompletedProcess[str]:
+            if "upload-cover" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"success": true, "data": {"url": "https://i0.hdslb.com/c.jpg"}}', stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"success": true, "data": {"result": {"code": 21566, "message": "投稿过于频繁"}}}', stderr="")
+
+        with mock.patch("bilibili_steward.biliup_runner.subprocess.run", side_effect=_fake_risk):
+            res_risk = runner.replace_cover(bvid="BV1COVERRISK1", cover_path=Path("/tmp/c.jpg"))
+        self.assertFalse(res_risk["ok"])
+        self.assertEqual(res_risk["error_code"], "21566")
+        self.assertTrue(res_risk["is_rate_limit"])
+
+    def test_swap_cover_drains_when_window_full_cover_only_and_yields_to_swap_video(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cov = root / "cover.jpg"
+            man = root / "manifest.json"
+            q = root / "queue.json"
+            cov.write_bytes(b"new-jpg")
+            man.write_text(
+                json.dumps({"title": "Cover Demo", "desc": "Desc", "dynamic": "Dyn", "tags": ["a"], "tid": 228, "copyright": 1}),
+                encoding="utf-8",
+            )
+            now = dt.datetime(2026, 12, 29, 20, 45, tzinfo=CST)
+            published_items = [
+                {
+                    "work_id": f"pub_{i}",
+                    "episode_key": f"demo:bili:pub_{i}",
+                    "live_state": "published",
+                    "note_id": f"BV1PUB{i:05d}",
+                    "published_at": "2026-12-28T10:00:00+08:00",
+                    "scheduled_publish_at": (now + dt.timedelta(days=i)).replace(hour=18, minute=0).isoformat(timespec="seconds"),
+                }
+                for i in range(16)
+            ]
+            q.write_text(
+                json.dumps(
+                    {
+                        "items": [
+                            *published_items,
+                            {
+                                "work_id": "cov_defer",
+                                "episode_key": "demo:bili:cov_defer",
+                                "action_kind": "swap_cover",
+                                "live_state": "unpublished",
+                                "publish_approved": True,
+                                "cover_path": str(cov),
+                                "cover_sha256": "defercov1111",
+                                "manifest_path": str(man),
+                                "live_binding": {
+                                    "note_id": "BV1COVDEFER1",
+                                    "scheduled_publish_at": "2026-12-29T22:00:00+08:00",
+                                    "live_video_sha256": "origvid111",
+                                },
+                            },
+                            {
+                                "work_id": "cov_sched",
+                                "episode_key": "demo:bili:cov_sched",
+                                "action_kind": "swap_cover",
+                                "live_state": "unpublished",
+                                "publish_approved": True,
+                                "cover_path": str(cov),
+                                "cover_sha256": "newcov1234567890",
+                                "manifest_path": str(man),
+                                "live_binding": {
+                                    "note_id": "BV1COVSCHED2",
+                                    "scheduled_publish_at": "2027-01-07T18:00:00+08:00",
+                                    "published_at": "2026-12-25T10:00:00+08:00",
+                                    "live_video_sha256": "origvid222",
+                                },
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            prov = LocalQueueTaskProvider(q)
+            acks: list[dict] = []
+            orig_ack = prov.record_publish_ack
+            def _cap_ack(payload: dict) -> dict:
+                acks.append(payload)
+                return orig_ack(payload)
+            prov.record_publish_ack = _cap_ack  # type: ignore[method-assign]
+
+            runner = BiliupRunner(biliup_bin="biliup", cookie_file="/tmp/none.json")
+            daemon = BilibiliStewardDaemon(
+                provider=prov,
+                runner=runner,
+                account_id="demo",
+                state_dir=root / "state",
+                allowed_hours_spec="0-24",
+                min_swap_interval_sec=0.0,
+            )
+            with mock.patch.object(
+                runner,
+                "replace_cover",
+                return_value={"ok": True, "bvid": "BV1COVSCHED2", "cover_url": "https://i0.hdslb.com/new.jpg", "dtime": 1799316000},
+            ) as rep_mock, mock.patch.object(runner, "fetch_analytics_overview", return_value={"ok": True, "overview": {}}):
+                s = daemon.run_once(now_dt=now)
+
+            self.assertIsNone(s["next_open_slot"])
+            self.assertEqual(s["swap_cover_pending"], 2)
+            self.assertEqual(s["swap_cover_result"]["action"], "swapped")
+            self.assertEqual(s["swap_cover_result"]["bvid"], "BV1COVSCHED2")
+            self.assertEqual(s["swap_cover_result"]["dtime_status"], "preserved_scheduled")
+            self.assertEqual(s["publish_result"]["reason"], "yielded_to_swap_cover")
+            self.assertEqual(rep_mock.call_count, 1)
+            self.assertEqual(acks[0]["action_kind"], "swap_cover")
+            self.assertEqual(acks[0]["idempotency_key"], "bili-swap-cover:demo:bili:cov_sched:BV1COVSCHED2:newcov123456")
+            self.assertEqual(acks[0]["live_video_sha256"], "origvid222")
+            self.assertEqual(acks[0]["live_cover_sha256"], "newcov1234567890")
+            self.assertEqual(acks[0]["published_at"], "2026-12-25T10:00:00+08:00")
+            self.assertEqual(acks[0]["scheduled_publish_at"], "2027-01-07T18:00:00+08:00")
+
+            # Also verify swap_cover yields when a swap_video executes in the same tick
+            vid = root / "v.mp4"
+            vid.write_bytes(b"v")
+            q_doc = json.loads(q.read_text(encoding="utf-8"))
+            q_doc["items"].append(
+                {
+                    "work_id": "vid_first",
+                    "episode_key": "demo:bili:vid_first",
+                    "action_kind": "swap_video",
+                    "live_state": "unpublished",
+                    "publish_approved": True,
+                    "video_path": str(vid),
+                    "video_sha256": "vidsha999",
+                    "manifest_path": str(man),
+                    "live_binding": {"note_id": "BV1VIDFIRST1", "live_cover_sha256": "keepcov"},
+                }
+            )
+            q.write_text(json.dumps(q_doc), encoding="utf-8")
+            with mock.patch.object(
+                runner,
+                "replace_video",
+                return_value={"ok": True, "bvid": "BV1VIDFIRST1", "aid": 1, "filename": "f1", "cover_url": "https://i0.hdslb.com/c.jpg"},
+            ), mock.patch.object(runner, "replace_cover") as cov_mock, mock.patch.object(
+                runner, "fetch_analytics_overview", return_value={"ok": True, "overview": {}}
+            ):
+                s2 = daemon.run_once(now_dt=now)
+            self.assertEqual(s2["swap_result"]["action"], "swapped")
+            self.assertEqual(s2["swap_cover_result"]["reason"], "yielded_to_swap_video")
+            self.assertEqual(s2["publish_result"]["reason"], "yielded_to_swap_video")
+            self.assertEqual(cov_mock.call_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

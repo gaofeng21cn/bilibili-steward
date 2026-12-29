@@ -100,6 +100,7 @@ class BilibiliStewardDaemon:
         self._last_swap_ts: float = 0.0
         self.publishes_verified_in_session = 0
         self.swaps_verified_in_session = 0
+        self.cover_swaps_verified_in_session = 0
         self.pins_verified_in_session = 0
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.scratch_dir.mkdir(parents=True, exist_ok=True)
@@ -201,6 +202,11 @@ class BilibiliStewardDaemon:
             for c in self.provider.peek_candidates(action_kinds=["swap_video"], limit=32)
             if str(c.get("action_kind") or "") == "swap_video"
         ]
+        swap_cover_candidates = [
+            c
+            for c in self.provider.peek_candidates(action_kinds=["swap_cover"], limit=32)
+            if str(c.get("action_kind") or "") == "swap_cover"
+        ]
         candidates = self.provider.peek_candidates(action_kinds=["publish_new"], limit=64)
         plan = select_next_candidate(candidates, latest_pillar=stats["latest_pillar"])
         next_slot = find_next_open_slot(
@@ -273,6 +279,61 @@ class BilibiliStewardDaemon:
                     if self.cooldown_until is not None and now < self.cooldown_until:
                         cooldown_active = True
 
+        swap_cover_result: dict[str, Any] = {"action": "skipped", "reason": "queue_idle"}
+        if swap_result.get("action") in ("swapped", "failed", "would_swap"):
+            swap_cover_result = {"action": "skipped", "reason": "yielded_to_swap_video"}
+        elif swap_cover_candidates:
+            if cooldown_active:
+                swap_cover_result = {
+                    "action": "skipped",
+                    "reason": f"cooldown_until:{self.cooldown_until.isoformat(timespec='seconds')}",
+                }
+            elif not allowed_now:
+                swap_cover_result = {"action": "skipped", "reason": f"outside_allowed_hours:{now.hour}"}
+            elif self._last_swap_ts > 0 and (time.monotonic() - self._last_swap_ts) < self.min_swap_interval_sec:
+                swap_cover_result = {"action": "skipped", "reason": "swap_interval_guard"}
+            else:
+                deferred_covers: list[dict[str, Any]] = []
+                selected_cover: tuple[dict[str, Any], dict[str, Any], str, int | None, str | None, str] | None = None
+                for sc in swap_cover_candidates:
+                    ek = str(sc.get("episode_key") or "").strip()
+                    inp_lb = (sc.get("input_payload") or {}).get("live_binding")
+                    lb_merged: dict[str, Any] = {
+                        **(bindings_by_ek.get(ek) or {}),
+                        **(inp_lb if isinstance(inp_lb, dict) else {}),
+                    }
+                    bvid = str(lb_merged.get("note_id") or lb_merged.get("bvid") or "").strip()
+                    if not bvid:
+                        deferred_covers.append({"episode_key": ek, "reason": "missing_bvid"})
+                        continue
+                    dtime_ts, dtime_iso, dtime_status = resolve_replace_video_dtime(lb_merged, now_dt=now)
+                    if dtime_status == "defer_outside_edit_window":
+                        deferred_covers.append(
+                            {"episode_key": ek, "bvid": bvid, "reason": dtime_status, "scheduled_publish_at": dtime_iso}
+                        )
+                        continue
+                    selected_cover = (sc, lb_merged, bvid, dtime_ts, dtime_iso, dtime_status)
+                    break
+
+                if selected_cover is None:
+                    swap_cover_result = {"action": "skipped", "reason": "all_swaps_deferred", "deferred": deferred_covers}
+                elif dry_run:
+                    sc, _lb, bvid, dtime_ts, dtime_iso, dtime_status = selected_cover
+                    swap_cover_result = {
+                        "action": "would_swap",
+                        "episode_key": sc["episode_key"],
+                        "bvid": bvid,
+                        "dtime_ts": dtime_ts,
+                        "dtime_status": dtime_status,
+                        "scheduled_publish_at": dtime_iso,
+                    }
+                else:
+                    sc, lb_merged, bvid, dtime_ts, dtime_iso, dtime_status = selected_cover
+                    swap_cover_result = self._execute_swap_cover(sc, lb_merged, bvid, dtime_ts, dtime_iso, dtime_status, now)
+                    self._last_swap_ts = time.monotonic()
+                    if self.cooldown_until is not None and now < self.cooldown_until:
+                        cooldown_active = True
+
         publish_result: dict[str, Any] = {"action": "skipped", "reason": "none"}
         ok_rate, rate_reason, rate_meta = check_rate_guard(
             bindings,
@@ -284,6 +345,8 @@ class BilibiliStewardDaemon:
 
         if swap_result.get("action") in ("swapped", "failed", "would_swap"):
             publish_result = {"action": "skipped", "reason": "yielded_to_swap_video"}
+        elif swap_cover_result.get("action") in ("swapped", "failed", "would_swap"):
+            publish_result = {"action": "skipped", "reason": "yielded_to_swap_cover"}
         elif cooldown_active:
             publish_result = {
                 "action": "skipped",
@@ -320,15 +383,18 @@ class BilibiliStewardDaemon:
             "next_open_slot": next_slot.isoformat(timespec="seconds") if next_slot else None,
             "queue_eligible": plan["eligible_count"],
             "swap_pending": len(swap_candidates),
+            "swap_cover_pending": len(swap_cover_candidates),
             "by_pillar_counts": plan["by_pillar_counts"],
             "rate_guard": {"ok": ok_rate, "reason": rate_reason, **rate_meta},
             "cooldown_state": "cooling" if cooldown_active else "ready",
             "cooldown_until": self.cooldown_until.isoformat(timespec="seconds") if self.cooldown_until else None,
             "publishes_verified_in_session": self.publishes_verified_in_session,
             "swaps_verified_in_session": self.swaps_verified_in_session,
+            "cover_swaps_verified_in_session": self.cover_swaps_verified_in_session,
             "pins_verified_in_session": self.pins_verified_in_session,
             "pin_summary": pin_summary,
             "swap_result": swap_result,
+            "swap_cover_result": swap_cover_result,
             "publish_result": publish_result,
         }
         if not dry_run:
@@ -341,6 +407,7 @@ class BilibiliStewardDaemon:
                     "rolling_24h": f"{rate_meta['rolling_24h_submissions']}/{self.max_submissions_per_24h}",
                     "queue_eligible": plan["eligible_count"],
                     "swap_pending": len(swap_candidates),
+                    "swap_cover_pending": len(swap_cover_candidates),
                     "latest_occupied_date": summary["latest_occupied_date"],
                     "cooldown_state": summary["cooldown_state"],
                     "outbox_pending": summary["outbox_pending"],
@@ -348,6 +415,95 @@ class BilibiliStewardDaemon:
                 status="degraded" if cooldown_active else "online",
             )
         return summary
+
+    def _execute_swap_cover(
+        self,
+        cand: dict[str, Any],
+        live_binding: dict[str, Any],
+        bvid: str,
+        dtime_ts: int | None,
+        dtime_iso: str | None,
+        dtime_status: str,
+        now: dt.datetime,
+    ) -> dict[str, Any]:
+        lease = self.provider.claim_item(cand, worker_node=self.worker_node, ttl_sec=600)
+        if lease is None:
+            return {"action": "skipped", "reason": "claim_contended_or_blocked", "episode_key": cand["episode_key"], "bvid": bvid}
+
+        stage_dir: Path | None = None
+        try:
+            with _LeaseHeartbeater(self.provider, lease, self.worker_node):
+                manifest = self.provider.fetch_manifest(lease)
+                if not manifest:
+                    self.provider.release_lease(lease, reason="manifest_fetch_failed")
+                    return {"action": "failed", "reason": "manifest_fetch_failed", "episode_key": lease["episode_key"], "bvid": bvid}
+                mat = self.provider.materialize_media(
+                    lease, manifest, self.scratch_dir, include_video=False, include_cover=True
+                )
+                if not mat.get("ok"):
+                    self.provider.release_lease(lease, reason=str(mat.get("error") or "materialize_failed"))
+                    return {"action": "failed", "reason": mat.get("error"), "episode_key": lease["episode_key"], "bvid": bvid}
+                stage_dir = mat.get("stage_dir") if mat.get("cleanup") else None
+
+                rep = self.runner.replace_cover(
+                    bvid=bvid,
+                    cover_path=Path(mat["cover_path"]),
+                    dtime_ts=dtime_ts,
+                )
+                if not rep.get("ok"):
+                    if rep.get("is_rate_limit") or rep.get("is_auth_error"):
+                        self.cooldown_until = now + dt.timedelta(seconds=self.cooldown_on_risk_sec)
+                    self.provider.release_lease(lease, reason=f"bili_swap_cover_{rep.get('error_code')}:{rep.get('error', '')[:120]}")
+                    return {
+                        "action": "failed",
+                        "episode_key": lease["episode_key"],
+                        "bvid": bvid,
+                        "error_code": rep.get("error_code"),
+                        "is_rate_limit": rep.get("is_rate_limit"),
+                        "is_auth_error": rep.get("is_auth_error"),
+                        "error": rep.get("error"),
+                    }
+
+                cov_sha = str(mat.get("cover_sha256") or "").strip()
+                vid_sha = str(live_binding.get("live_video_sha256") or "").strip() or None
+                pub_at = str(live_binding.get("published_at") or "").strip() or _now_cst().isoformat(timespec="seconds")
+                eff_sched = dtime_iso if dtime_ts is not None else (str(live_binding.get("scheduled_publish_at") or "").strip() or None)
+                self.provider.record_publish_ack(
+                    {
+                        "idempotency_key": f"bili-swap-cover:{lease['episode_key']}:{bvid}:{cov_sha[:12]}",
+                        "lease_id": lease.get("lease_id"),
+                        "claim_token": lease.get("claim_token"),
+                        "episode_key": lease["episode_key"],
+                        "platform": "bilibili",
+                        "account_id": self.account_id,
+                        "action_kind": "swap_cover",
+                        "note_id": bvid,
+                        "live_state": "published",
+                        "live_video_sha256": vid_sha,
+                        "live_cover_sha256": cov_sha,
+                        "published_at": pub_at,
+                        **({"scheduled_publish_at": eff_sched} if eff_sched else {}),
+                        "worker_node": self.worker_node,
+                    }
+                )
+                self.cover_swaps_verified_in_session += 1
+                return {
+                    "action": "swapped",
+                    "episode_key": lease["episode_key"],
+                    "bvid": bvid,
+                    "cover_url": rep.get("cover_url"),
+                    "dtime_status": dtime_status,
+                    "scheduled_publish_at": eff_sched,
+                }
+        except Exception as exc:
+            try:
+                self.provider.release_lease(lease, reason=f"unexpected:{exc}")
+            except Exception:
+                pass
+            return {"action": "failed", "episode_key": lease["episode_key"], "bvid": bvid, "error": str(exc)[:240]}
+        finally:
+            if stage_dir is not None and stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
 
     def _execute_swap_video(
         self,
