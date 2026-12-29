@@ -123,6 +123,15 @@ class BilibiliStewardDaemon:
             os.fsync(fh.fileno())
         os.replace(tmp, self.metrics_path)
         self._last_metrics_ts = now_m
+        if snap["ok"]:
+            try:
+                self.provider.push_metrics_snapshot(
+                    account_id=self.account_id,
+                    platform="bilibili",
+                    snapshot=snap,
+                )
+            except Exception:
+                pass
         return bool(res.get("ok"))
 
     def run_pin_pending(self, *, bindings: list[dict[str, Any]] | None = None, now_dt: dt.datetime | None = None) -> dict[str, Any]:
