@@ -17,6 +17,7 @@ from bilibili_steward.scheduler import (
     CST,
     check_rate_guard,
     find_next_open_slot,
+    resolve_replace_video_dtime,
     select_next_candidate,
     select_pin_eligible,
 )
@@ -167,6 +168,192 @@ class TestBilibiliSteward(unittest.TestCase):
             # Second tick inside cooldown skips upload cleanly
             s2 = daemon.run_once(now_dt=dt.datetime(2026, 12, 26, 19, 5, tzinfo=CST))
             self.assertTrue(str(s2["publish_result"]["reason"]).startswith("cooldown_until:"))
+
+    def test_resolve_replace_video_dtime_branches(self) -> None:
+        now = dt.datetime(2026, 12, 29, 18, 0, tzinfo=CST)
+        # No scheduled timestamp -> immediate (omit dtime)
+        ts, iso, status = resolve_replace_video_dtime({}, now_dt=now)
+        self.assertEqual((ts, iso, status), (None, None, "immediate"))
+        # Already released -> omit dtime even without publish_mode
+        ts, iso, status = resolve_replace_video_dtime(
+            {"scheduled_publish_at": "2026-12-25T18:00:00+08:00"}, now_dt=now
+        )
+        self.assertEqual(status, "already_released")
+        self.assertIsNone(ts)
+        # Inside [now+4h, now+15d] -> preserve dtime even without publish_mode
+        sched = dt.datetime(2027, 1, 3, 18, 0, tzinfo=CST)
+        ts, iso, status = resolve_replace_video_dtime(
+            {"scheduled_publish_at": sched.isoformat(timespec="seconds")}, now_dt=now
+        )
+        self.assertEqual(status, "preserved_scheduled")
+        self.assertEqual(ts, int(sched.timestamp()))
+        # Inside (now, now+4h) -> defer
+        ts, iso, status = resolve_replace_video_dtime(
+            {"scheduled_publish_at": "2026-12-29T20:00:00+08:00"}, now_dt=now
+        )
+        self.assertEqual(status, "defer_outside_edit_window")
+        self.assertIsNone(ts)
+        # Beyond now+15d -> defer
+        ts, iso, status = resolve_replace_video_dtime(
+            {"scheduled_publish_at": "2027-01-20T18:00:00+08:00"}, now_dt=now
+        )
+        self.assertEqual(status, "defer_outside_edit_window")
+        self.assertIsNone(ts)
+
+    def test_swap_video_drains_when_window_full_and_defers_near_release(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vid = root / "new.mp4"
+            man = root / "manifest.json"
+            q = root / "queue.json"
+            vid.write_bytes(b"new-mp4")
+            man.write_text(
+                json.dumps({"title": "Swap Demo", "desc": "Desc", "dynamic": "Dyn", "tags": ["a"], "tid": 228, "copyright": 1}),
+                encoding="utf-8",
+            )
+            now = dt.datetime(2026, 12, 29, 18, 0, tzinfo=CST)
+            # Fill all 16 upcoming dates so publish_new hits window_15d_full
+            published_items = [
+                {
+                    "work_id": f"pub_{i}",
+                    "episode_key": f"demo:bili:pub_{i}",
+                    "live_state": "published",
+                    "note_id": f"BV1PUB{i:05d}",
+                    "published_at": "2026-12-28T10:00:00+08:00",
+                    "scheduled_publish_at": (now + dt.timedelta(days=i)).replace(hour=18, minute=0).isoformat(timespec="seconds"),
+                }
+                for i in range(16)
+            ]
+            q.write_text(
+                json.dumps(
+                    {
+                        "items": [
+                            *published_items,
+                            {
+                                "work_id": "swap_defer",
+                                "episode_key": "demo:bili:swap_defer",
+                                "action_kind": "swap_video",
+                                "live_state": "unpublished",
+                                "publish_approved": True,
+                                "video_path": str(vid),
+                                "video_sha256": "deadbeef12345678",
+                                "manifest_path": str(man),
+                                "live_binding": {
+                                    "note_id": "BV1DEFER0001",
+                                    "scheduled_publish_at": "2026-12-29T20:00:00+08:00",
+                                    "published_at": "2026-12-24T12:00:00+08:00",
+                                    "live_cover_sha256": "origcov111",
+                                },
+                            },
+                            {
+                                "work_id": "swap_live",
+                                "episode_key": "demo:bili:swap_live",
+                                "action_kind": "swap_video",
+                                "live_state": "unpublished",
+                                "publish_approved": True,
+                                "video_path": str(vid),
+                                "video_sha256": "abcdef1234567890",
+                                "manifest_path": str(man),
+                                "live_binding": {
+                                    "note_id": "BV1LIVE00002",
+                                    "scheduled_publish_at": "2027-01-03T18:00:00+08:00",
+                                    "published_at": "2026-12-24T12:00:00+08:00",
+                                    "live_cover_sha256": "origcov222",
+                                },
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            prov = LocalQueueTaskProvider(q)
+            acks: list[dict] = []
+            orig_ack = prov.record_publish_ack
+            def _cap_ack(payload: dict) -> dict:
+                acks.append(payload)
+                return orig_ack(payload)
+            prov.record_publish_ack = _cap_ack  # type: ignore[method-assign]
+
+            runner = BiliupRunner(biliup_bin="biliup", cookie_file="/tmp/none.json")
+            daemon = BilibiliStewardDaemon(
+                provider=prov,
+                runner=runner,
+                account_id="demo",
+                state_dir=root / "state",
+                allowed_hours_spec="0-24",
+                min_swap_interval_sec=0.0,
+            )
+            with mock.patch.object(
+                runner,
+                "replace_video",
+                return_value={"ok": True, "bvid": "BV1LIVE00002", "aid": 12345, "filename": "f1", "cover_url": "https://i0.hdslb.com/c.jpg"},
+            ) as rep_mock, mock.patch.object(runner, "fetch_analytics_overview", return_value={"ok": True, "overview": {}}):
+                s = daemon.run_once(now_dt=now)
+
+            self.assertIsNone(s["next_open_slot"])
+            self.assertEqual(s["swap_pending"], 2)
+            self.assertEqual(s["swap_result"]["action"], "swapped")
+            self.assertEqual(s["swap_result"]["bvid"], "BV1LIVE00002")
+            self.assertEqual(s["swap_result"]["dtime_status"], "preserved_scheduled")
+            self.assertEqual(s["publish_result"]["reason"], "yielded_to_swap_video")
+            self.assertEqual(rep_mock.call_count, 1)
+            self.assertEqual(acks[0]["action_kind"], "swap_video")
+            self.assertEqual(acks[0]["idempotency_key"], "bili-swap:demo:bili:swap_live:BV1LIVE00002:abcdef123456")
+            self.assertEqual(acks[0]["live_video_sha256"], "abcdef1234567890")
+            self.assertEqual(acks[0]["live_cover_sha256"], "origcov222")
+            self.assertEqual(acks[0]["published_at"], "2026-12-24T12:00:00+08:00")
+            self.assertEqual(acks[0]["scheduled_publish_at"], "2027-01-03T18:00:00+08:00")
+
+    def test_swap_video_21566_triggers_cooldown(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vid = root / "new.mp4"
+            man = root / "manifest.json"
+            q = root / "queue.json"
+            vid.write_bytes(b"v")
+            man.write_text(
+                json.dumps({"title": "Swap Risk", "desc": "D", "dynamic": "", "tags": ["t"], "tid": 228, "copyright": 1}),
+                encoding="utf-8",
+            )
+            q.write_text(
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "work_id": "swap_r",
+                                "episode_key": "demo:bili:swap_r",
+                                "action_kind": "swap_video",
+                                "live_state": "unpublished",
+                                "publish_approved": True,
+                                "video_path": str(vid),
+                                "video_sha256": "aaa111222333",
+                                "manifest_path": str(man),
+                                "live_binding": {"note_id": "BV1RISK00001"},
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            prov = LocalQueueTaskProvider(q)
+            runner = BiliupRunner(biliup_bin="biliup", cookie_file="/tmp/none.json")
+            daemon = BilibiliStewardDaemon(
+                provider=prov,
+                runner=runner,
+                account_id="demo",
+                state_dir=root / "state",
+                allowed_hours_spec="0-24",
+            )
+            with mock.patch.object(
+                runner,
+                "replace_video",
+                return_value={"ok": False, "error_code": "21566", "is_rate_limit": True, "is_auth_error": False, "error": "too frequent"},
+            ), mock.patch.object(runner, "fetch_analytics_overview", return_value={"ok": True, "overview": {}}):
+                s1 = daemon.run_once(now_dt=dt.datetime(2026, 12, 29, 18, 0, tzinfo=CST))
+            self.assertEqual(s1["swap_result"]["error_code"], "21566")
+            self.assertIsNotNone(daemon.cooldown_until)
+            s2 = daemon.run_once(now_dt=dt.datetime(2026, 12, 29, 18, 5, tzinfo=CST))
+            self.assertTrue(str(s2["swap_result"]["reason"]).startswith("cooldown_until:"))
 
 
 if __name__ == "__main__":

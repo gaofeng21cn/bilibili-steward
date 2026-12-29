@@ -32,6 +32,8 @@ class TaskProvider(Protocol):
         item: dict[str, Any],
         manifest: dict[str, Any],
         scratch_dir: Path,
+        *,
+        include_cover: bool = True,
     ) -> dict[str, Any]: ...
 
     def record_publish_ack(self, payload: dict[str, Any]) -> dict[str, Any]: ...
@@ -79,12 +81,15 @@ class LocalQueueTaskProvider:
                 continue
             if not it.get("publish_approved", True):
                 continue
+            act = str(it.get("action_kind") or "publish_new").strip()
+            if action_kinds and act not in action_kinds:
+                continue
             ek = str(it.get("episode_key") or it.get("work_id") or "")
             out.append(
                 {
                     "episode_key": ek,
                     "item_id": str(it.get("item_id") or it.get("work_id") or ek),
-                    "action_kind": "publish_new",
+                    "action_kind": act,
                     "pillar_id": it.get("pillar_id"),
                     "composition_mode": it.get("composition_mode") or "",
                     "source_rel_dir": str(it.get("source_rel_dir") or ""),
@@ -115,15 +120,26 @@ class LocalQueueTaskProvider:
         item: dict[str, Any],
         manifest: dict[str, Any],
         scratch_dir: Path,
+        *,
+        include_cover: bool = True,
     ) -> dict[str, Any]:
         inp = item.get("input_payload") or {}
         vid = str(inp.get("video_path") or "")
         cov = str(inp.get("cover_path") or "")
-        if not vid or not cov:
+        if not vid or (include_cover and not cov):
             return {"ok": False, "error": "local_queue_missing_media_paths"}
-        if not Path(vid).is_file() or not Path(cov).is_file():
+        if not Path(vid).is_file() or (include_cover and not Path(cov).is_file()):
             return {"ok": False, "error": "local_queue_media_file_missing"}
-        return {"ok": True, "video_path": Path(vid), "cover_path": Path(cov), "cleanup": False}
+        res: dict[str, Any] = {
+            "ok": True,
+            "video_path": Path(vid),
+            "video_sha256": str(inp.get("video_sha256") or ""),
+            "cleanup": False,
+        }
+        if include_cover:
+            res["cover_path"] = Path(cov)
+            res["cover_sha256"] = str(inp.get("cover_sha256") or "")
+        return res
 
     def record_publish_ack(self, payload: dict[str, Any]) -> dict[str, Any]:
         doc = self._load()
@@ -283,6 +299,8 @@ class MatrixHttpTaskProvider:
         item: dict[str, Any],
         manifest: dict[str, Any],
         scratch_dir: Path,
+        *,
+        include_cover: bool = True,
     ) -> dict[str, Any]:
         rel_dir = str(
             item.get("source_rel_dir")
@@ -299,30 +317,32 @@ class MatrixHttpTaskProvider:
                 vid_name = fname
             elif fname.endswith((".jpg", ".jpeg", ".png")) and ("cover" in fname.lower() or "封面" in fname):
                 cov_name = fname
-        if not vid_name or not cov_name:
+        if not vid_name or (include_cover and not cov_name):
             return {"ok": False, "error": "manifest_missing_video_or_cover"}
         vid_sha = str((files.get(vid_name) or {}).get("sha256") or "").strip() or None
-        cov_sha = str((files.get(cov_name) or {}).get("sha256") or "").strip() or None
+        cov_sha = str((files.get(cov_name) or {}).get("sha256") or "").strip() or None if cov_name else None
 
         work_dir = Path(tempfile.mkdtemp(prefix="bili-stage-", dir=str(scratch_dir)))
         vid_dst = work_dir / vid_name
-        cov_dst = work_dir / cov_name
         v_res = self.hub.download_artifact_to_file(f"{rel_dir}/{vid_name}", vid_dst, expected_sha256=vid_sha)
         if not v_res.get("ok"):
             return {"ok": False, "error": f"video_download_failed:{v_res}"}
-        c_res = self.hub.download_artifact_to_file(f"{rel_dir}/{cov_name}", cov_dst, expected_sha256=cov_sha)
-        if not c_res.get("ok"):
-            vid_dst.unlink(missing_ok=True)
-            return {"ok": False, "error": f"cover_download_failed:{c_res}"}
-        return {
+        out: dict[str, Any] = {
             "ok": True,
             "video_path": vid_dst,
-            "cover_path": cov_dst,
             "video_sha256": v_res["sha256"],
-            "cover_sha256": c_res["sha256"],
             "stage_dir": work_dir,
             "cleanup": True,
         }
+        if include_cover:
+            cov_dst = work_dir / cov_name
+            c_res = self.hub.download_artifact_to_file(f"{rel_dir}/{cov_name}", cov_dst, expected_sha256=cov_sha)
+            if not c_res.get("ok"):
+                vid_dst.unlink(missing_ok=True)
+                return {"ok": False, "error": f"cover_download_failed:{c_res}"}
+            out["cover_path"] = cov_dst
+            out["cover_sha256"] = c_res["sha256"]
+        return out
 
     def record_publish_ack(self, payload: dict[str, Any]) -> dict[str, Any]:
         idem = str(payload.get("idempotency_key") or "").strip()

@@ -241,6 +241,35 @@ def select_next_candidate(
     }
 
 
+def resolve_replace_video_dtime(
+    live_binding: dict[str, Any],
+    *,
+    now_dt: dt.datetime | None = None,
+) -> tuple[int | None, str | None, str]:
+    """Resolve `/x/vu/web/edit` `dtime` so replacing a scheduled archive never drops its timer.
+
+    Returns `(dtime_ts, scheduled_iso, status)` where `status` is one of:
+    - `"immediate"`: no scheduled publish timestamp (omit `dtime`)
+    - `"already_released"`: scheduled timestamp is in the past (omit `dtime`)
+    - `"preserved_scheduled"`: scheduled timestamp is inside `[now+4h, now+15d]` (keep `dtime`)
+    - `"defer_outside_edit_window"`: scheduled timestamp is inside `(now, now+4h)` or `> now+15d`
+    """
+    now = (now_dt or dt.datetime.now(CST)).astimezone(CST)
+    pub_mode = str(live_binding.get("publish_mode") or "").strip().lower()
+    sched_raw = str(live_binding.get("scheduled_publish_at") or "").strip()
+    if sched_raw and pub_mode in ("", "scheduled"):
+        sched_dt = parse_cst_datetime(sched_raw)
+        if sched_dt is not None:
+            iso_s = sched_dt.isoformat(timespec="seconds")
+            delta_sec = (sched_dt - now).total_seconds()
+            if delta_sec <= 0:
+                return None, iso_s, "already_released"
+            if 4 * 3600 <= delta_sec <= 15 * 86400:
+                return int(sched_dt.timestamp()), iso_s, "preserved_scheduled"
+            return None, iso_s, "defer_outside_edit_window"
+    return None, (sched_raw or None), "immediate"
+
+
 def select_pin_eligible(
     bindings: list[dict[str, Any]],
     *,
