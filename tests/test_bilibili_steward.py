@@ -76,6 +76,39 @@ class TestBilibiliSteward(unittest.TestCase):
         )
         self.assertEqual(p2["selected"]["item_id"], "native_001_history_of_timekeeping_30m")
 
+    def test_generic_longform_track_rotation_and_numeric_order(self) -> None:
+        cands = [
+            {"item_id": "acct_e02_bilingual_pressure"},
+            {"item_id": "acct_e01_bilingual_report"},
+            {"item_id": "acct_y01_cantonese_guide"},
+            {"item_id": "acct_l10_fever_home"},
+            {"item_id": "acct_l09_mens_health"},
+            {"item_id": "acct_l02_growth"},
+            {"item_id": "acct_l01_checkup"},
+        ]
+        order: list[str] = []
+        latest_pillar: str | None = None
+        remaining = list(cands)
+        while remaining:
+            plan = select_next_candidate(remaining, latest_pillar=latest_pillar)
+            sel = plan["selected"]
+            assert sel is not None
+            order.append(sel["item_id"])
+            latest_pillar = sel["pillar_id"]
+            remaining = [c for c in remaining if c["item_id"] != sel["item_id"]]
+        self.assertEqual(
+            order,
+            [
+                "acct_l01_checkup",
+                "acct_l02_growth",
+                "acct_e01_bilingual_report",
+                "acct_y01_cantonese_guide",
+                "acct_l09_mens_health",
+                "acct_l10_fever_home",
+                "acct_e02_bilingual_pressure",
+            ],
+        )
+
     def test_pin_eligible_and_idempotent_rpid_reuse(self) -> None:
         now = dt.datetime(2026, 12, 25, 18, 10, tzinfo=CST)
         bindings = [

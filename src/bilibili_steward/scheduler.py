@@ -78,6 +78,14 @@ def classify_pillar(
         return exp
     hints = pillar_hints or DEFAULT_PILLAR_HINTS
     low = str(identifier or "").lower()
+    if pillar_order == DEFAULT_PILLAR_ORDER:
+        m_long = re.search(r"_l(\d+)_", low)
+        if m_long:
+            return "P1_language_fieldwork" if (int(m_long.group(1)) % 2 == 1) else "P2_engineering_urban"
+        if "bilingual_" in low:
+            return "P4_institution_society"
+        if "cantonese_" in low:
+            return "P3_myth_civilization"
     for pillar in pillar_order:
         if any(h in low for h in hints.get(pillar, ())):
             return pillar
@@ -90,6 +98,8 @@ def item_sort_key(item: dict[str, Any]) -> tuple[int, int, str]:
     mode = str(item.get("composition_mode") or "").strip().lower()
     tier = 0 if (mode == "bilibili_native" or wid.startswith("native_")) else 1
     m = re.match(r"^(?:bili|native)_(\d+)", wid)
+    if not m:
+        m = re.search(r"_[a-z](\d+)_", wid)
     num = int(m.group(1)) if m else 999999
     return (tier, num, wid)
 
