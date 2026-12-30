@@ -14,6 +14,7 @@ from .biliup_runner import BiliupRunner
 from .providers import TaskProvider
 from .scheduler import (
     CST,
+    DEFAULT_PILLAR_ORDER,
     check_rate_guard,
     find_next_open_slot,
     in_allowed_hours,
@@ -77,6 +78,8 @@ class BilibiliStewardDaemon:
         metrics_interval_sec: int = 3600 * 6,
         line: str = "",
         submit: str = "",
+        pillar_order: tuple[str, ...] | None = None,
+        pillar_hints: dict[str, tuple[str, ...]] | None = None,
     ) -> None:
         self.provider = provider
         self.runner = runner
@@ -95,6 +98,8 @@ class BilibiliStewardDaemon:
         self.metrics_interval_sec = int(metrics_interval_sec)
         self.line = line
         self.submit = submit
+        self.pillar_order: tuple[str, ...] = tuple(pillar_order) if pillar_order else DEFAULT_PILLAR_ORDER
+        self.pillar_hints: dict[str, tuple[str, ...]] | None = dict(pillar_hints) if pillar_hints is not None else None
         self.cooldown_until: dt.datetime | None = None
         self._last_metrics_ts: float = 0.0
         self._last_swap_ts: float = 0.0
@@ -196,7 +201,11 @@ class BilibiliStewardDaemon:
             for b in bindings
             if str(b.get("episode_key") or "").strip()
         }
-        stats = summarize_published_bindings(bindings)
+        stats = summarize_published_bindings(
+            bindings,
+            pillar_order=self.pillar_order,
+            pillar_hints=self.pillar_hints,
+        )
         swap_candidates = [
             c
             for c in self.provider.peek_candidates(action_kinds=["swap_video"], limit=32)
@@ -208,7 +217,12 @@ class BilibiliStewardDaemon:
             if str(c.get("action_kind") or "") == "swap_cover"
         ]
         candidates = self.provider.peek_candidates(action_kinds=["publish_new"], limit=64)
-        plan = select_next_candidate(candidates, latest_pillar=stats["latest_pillar"])
+        plan = select_next_candidate(
+            candidates,
+            latest_pillar=stats["latest_pillar"],
+            pillar_order=self.pillar_order,
+            pillar_hints=self.pillar_hints,
+        )
         next_slot = find_next_open_slot(
             stats["occupied_dates"],
             now_dt=now,

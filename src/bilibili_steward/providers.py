@@ -235,9 +235,11 @@ class MatrixHttpTaskProvider:
             out.append(
                 {
                     **row,
-                    "item_id": str(inp.get("item_id") or ""),
-                    "source_rel_dir": str(inp.get("source_rel_dir") or ""),
-                    "title": str(inp.get("title") or ""),
+                    "item_id": str(inp.get("item_id") or row.get("item_id") or ""),
+                    "pillar_id": row.get("pillar_id") or inp.get("pillar_id"),
+                    "composition_mode": str(row.get("composition_mode") or inp.get("composition_mode") or ""),
+                    "source_rel_dir": str(inp.get("source_rel_dir") or row.get("source_rel_dir") or ""),
+                    "title": str(inp.get("title") or row.get("title") or ""),
                 }
             )
         return out
