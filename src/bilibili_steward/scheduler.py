@@ -66,6 +66,49 @@ def in_allowed_hours(now_dt: dt.datetime, allowed_hours: tuple[int, int]) -> boo
     return allowed_hours[0] <= cur.hour < allowed_hours[1]
 
 
+def parse_account_pillar_config(
+    bili_cfg: dict[str, Any] | None,
+) -> tuple[tuple[str, ...] | None, dict[str, tuple[str, ...]] | None]:
+    """Parse declarative per-account `pillar_order` and `pillars`/`pillar_hints` from `platforms.bilibili`."""
+    if not isinstance(bili_cfg, dict):
+        return None, None
+    raw_order = bili_cfg.get("pillar_order")
+    raw_pillars = bili_cfg.get("pillars")
+    raw_hints = bili_cfg.get("pillar_hints")
+
+    order_list: list[str] = []
+    if isinstance(raw_order, list):
+        order_list = [str(p).strip() for p in raw_order if str(p).strip()]
+
+    hints_map: dict[str, list[str]] = {}
+    if isinstance(raw_pillars, list):
+        for entry in raw_pillars:
+            if not isinstance(entry, dict):
+                continue
+            pid = str(entry.get("pillar_id") or "").strip()
+            if not pid:
+                continue
+            if pid not in order_list and not isinstance(raw_order, list):
+                order_list.append(pid)
+            sh = entry.get("series_hints")
+            if isinstance(sh, list):
+                hints_map.setdefault(pid, []).extend(str(h).strip().lower() for h in sh if str(h).strip())
+
+    if isinstance(raw_hints, dict):
+        for k, v in raw_hints.items():
+            pid = str(k).strip()
+            if not pid:
+                continue
+            if isinstance(v, (list, tuple)):
+                hints_map.setdefault(pid, []).extend(str(h).strip().lower() for h in v if str(h).strip())
+
+    dedup_order = tuple(dict.fromkeys(order_list))
+    if not dedup_order:
+        return None, None
+    final_hints = {pid: tuple(dict.fromkeys(hints_map.get(pid, []))) for pid in dedup_order}
+    return dedup_order, final_hints
+
+
 def classify_pillar(
     identifier: str,
     *,
@@ -73,12 +116,13 @@ def classify_pillar(
     pillar_order: tuple[str, ...] = DEFAULT_PILLAR_ORDER,
     pillar_hints: dict[str, tuple[str, ...]] | None = None,
 ) -> str:
+    eff_order = pillar_order or DEFAULT_PILLAR_ORDER
     exp = str(explicit_pillar or "").strip()
-    if exp and exp in pillar_order:
+    if exp and exp in eff_order:
         return exp
-    hints = pillar_hints or DEFAULT_PILLAR_HINTS
+    hints = pillar_hints if pillar_hints is not None else DEFAULT_PILLAR_HINTS
     low = str(identifier or "").lower()
-    if pillar_order == DEFAULT_PILLAR_ORDER:
+    if eff_order == DEFAULT_PILLAR_ORDER and pillar_hints is None:
         m_long = re.search(r"_l(\d+)_", low)
         if m_long:
             return "P1_language_fieldwork" if (int(m_long.group(1)) % 2 == 1) else "P2_engineering_urban"
@@ -86,17 +130,25 @@ def classify_pillar(
             return "P4_institution_society"
         if "cantonese_" in low:
             return "P3_myth_civilization"
-    for pillar in pillar_order:
-        if any(h in low for h in hints.get(pillar, ())):
+    for pillar in eff_order:
+        if any(h.lower() in low for h in hints.get(pillar, ())):
             return pillar
-    return pillar_order[-1]
+    return eff_order[-1]
 
 
 def item_sort_key(item: dict[str, Any]) -> tuple[int, int, str]:
-    """Prefer standalone `bilibili_native` works inside a pillar, then ascending numeric id."""
+    """Prefer standalone `bilibili_native`, then flagship narrative (`_n`/`_y`), then handbooks (`bili_`/`_l`), then bilingual (`_e`)."""
     wid = str(item.get("item_id") or item.get("work_id") or "").strip()
-    mode = str(item.get("composition_mode") or "").strip().lower()
-    tier = 0 if (mode == "bilibili_native" or wid.startswith("native_")) else 1
+    inp = item.get("input_payload") if isinstance(item.get("input_payload"), dict) else {}
+    mode = str(item.get("composition_mode") or inp.get("composition_mode") or "").strip().lower()
+    if mode == "bilibili_native" or wid.startswith("native_"):
+        tier = 0
+    elif re.search(r"_[ny]\d+_", wid):
+        tier = 1
+    elif re.search(r"_e\d+_", wid):
+        tier = 3
+    else:
+        tier = 2
     m = re.match(r"^(?:bili|native)_(\d+)", wid)
     if not m:
         m = re.search(r"_[a-z](\d+)_", wid)
@@ -104,8 +156,14 @@ def item_sort_key(item: dict[str, Any]) -> tuple[int, int, str]:
     return (tier, num, wid)
 
 
-def summarize_published_bindings(bindings: list[dict[str, Any]]) -> dict[str, Any]:
+def summarize_published_bindings(
+    bindings: list[dict[str, Any]],
+    *,
+    pillar_order: tuple[str, ...] = DEFAULT_PILLAR_ORDER,
+    pillar_hints: dict[str, tuple[str, ...]] | None = None,
+) -> dict[str, Any]:
     """Compute occupied CST dates, rolling-24h submission timestamps, and latest pillar."""
+    eff_order = pillar_order or DEFAULT_PILLAR_ORDER
     sub_times: list[dt.datetime] = []
     occupied_dates: set[dt.date] = set()
     latest_date: dt.date | None = None
@@ -124,8 +182,21 @@ def summarize_published_bindings(bindings: list[dict[str, Any]]) -> dict[str, An
             continue
         d_occ = rel_dt.date()
         occupied_dates.add(d_occ)
-        ident = str(row.get("item_id") or row.get("work_id") or row.get("series_id") or "")
-        pillar = classify_pillar(ident, explicit_pillar=row.get("pillar_id"))
+        inp = row.get("input_payload") if isinstance(row.get("input_payload"), dict) else {}
+        ident = str(
+            row.get("item_id")
+            or row.get("work_id")
+            or row.get("episode_key")
+            or row.get("series_id")
+            or ""
+        )
+        exp_pillar = row.get("pillar_id") or inp.get("pillar_id")
+        pillar = classify_pillar(
+            ident,
+            explicit_pillar=exp_pillar,
+            pillar_order=eff_order,
+            pillar_hints=pillar_hints,
+        )
         if (
             latest_date is None
             or d_occ > latest_date
@@ -219,22 +290,31 @@ def select_next_candidate(
     *,
     latest_pillar: str | None,
     pillar_order: tuple[str, ...] = DEFAULT_PILLAR_ORDER,
+    pillar_hints: dict[str, tuple[str, ...]] | None = None,
 ) -> dict[str, Any]:
-    """Select next candidate by round-robin across pillars with `bilibili_native` priority."""
-    buckets: dict[str, list[dict[str, Any]]] = {p: [] for p in pillar_order}
+    """Select next candidate by round-robin across pillars with `bilibili_native` / flagship priority."""
+    eff_order = pillar_order or DEFAULT_PILLAR_ORDER
+    buckets: dict[str, list[dict[str, Any]]] = {p: [] for p in eff_order}
     for cand in candidates:
+        inp = cand.get("input_payload") if isinstance(cand.get("input_payload"), dict) else {}
         ident = str(cand.get("item_id") or cand.get("work_id") or cand.get("episode_key") or "")
-        pillar = classify_pillar(ident, explicit_pillar=cand.get("pillar_id"), pillar_order=pillar_order)
+        exp_pillar = cand.get("pillar_id") or inp.get("pillar_id")
+        pillar = classify_pillar(
+            ident,
+            explicit_pillar=exp_pillar,
+            pillar_order=eff_order,
+            pillar_hints=pillar_hints,
+        )
         enriched = {**cand, "pillar_id": pillar}
         buckets.setdefault(pillar, []).append(enriched)
     for pillar in buckets:
         buckets[pillar].sort(key=item_sort_key)
 
-    if latest_pillar in pillar_order:
-        idx = pillar_order.index(latest_pillar)
-        order = list(pillar_order[idx + 1 :] + pillar_order[: idx + 1])
+    if latest_pillar in eff_order:
+        idx = eff_order.index(latest_pillar)
+        order = list(eff_order[idx + 1 :] + eff_order[: idx + 1])
     else:
-        order = list(pillar_order)
+        order = list(eff_order)
 
     selected: dict[str, Any] | None = None
     for pillar in order:
@@ -247,7 +327,7 @@ def select_next_candidate(
         "pillar_order": order,
         "latest_pillar": latest_pillar,
         "eligible_count": len(candidates),
-        "by_pillar_counts": {p: len(buckets.get(p) or []) for p in pillar_order},
+        "by_pillar_counts": {p: len(buckets.get(p) or []) for p in eff_order},
     }
 
 

@@ -17,6 +17,7 @@ from .scheduler import (
     CST,
     check_rate_guard,
     find_next_open_slot,
+    parse_account_pillar_config,
     select_next_candidate,
     select_pin_eligible,
     summarize_published_bindings,
@@ -75,6 +76,7 @@ def discover_bilibili_accounts(
                     channel_id = str(ch_name).strip()
                     break
         rate_guard = bili.get("rate_guard") if isinstance(bili.get("rate_guard"), dict) else {}
+        pillar_order, pillar_hints = parse_account_pillar_config(bili)
         found[acct_id] = {
             "account_id": acct_id,
             "display_name": str(bili.get("display_name") or doc.get("display_name") or acct_id),
@@ -86,6 +88,8 @@ def discover_bilibili_accounts(
             "cookie_file": cookie_path,
             "channel_id": channel_id,
             "rate_guard": rate_guard,
+            "pillar_order": pillar_order,
+            "pillar_hints": pillar_hints,
         }
 
     if requested:
@@ -170,6 +174,8 @@ class MultiAccountBilibiliSupervisor:
                 min_interval_minutes=eff_min_int,
                 line=line,
                 submit=submit,
+                pillar_order=acct.get("pillar_order"),
+                pillar_hints=acct.get("pillar_hints"),
             )
             self._workers.append((acct, daemon))
 
@@ -209,7 +215,11 @@ class MultiAccountBilibiliSupervisor:
             aid = acct["account_id"]
             try:
                 bindings = d.provider.list_bindings()
-                stats = summarize_published_bindings(bindings)
+                stats = summarize_published_bindings(
+                    bindings,
+                    pillar_order=d.pillar_order,
+                    pillar_hints=d.pillar_hints,
+                )
                 next_slot = find_next_open_slot(stats["occupied_dates"], slot_hour=d.slot_hour, slot_minute=d.slot_minute)
                 ok_rate, reason, meta = check_rate_guard(
                     bindings,
@@ -218,7 +228,12 @@ class MultiAccountBilibiliSupervisor:
                     min_interval_minutes=d.min_interval_minutes,
                 )
                 cands = d.provider.peek_candidates(action_kinds=["publish_new"], limit=64)
-                plan = select_next_candidate(cands, latest_pillar=stats["latest_pillar"])
+                plan = select_next_candidate(
+                    cands,
+                    latest_pillar=stats["latest_pillar"],
+                    pillar_order=d.pillar_order,
+                    pillar_hints=d.pillar_hints,
+                )
                 pin_due = select_pin_eligible(bindings)
                 rows.append(
                     {
@@ -228,9 +243,11 @@ class MultiAccountBilibiliSupervisor:
                         "enabled": True,
                         "channel_id": acct["channel_id"],
                         "published_count": len(bindings),
+                        "latest_pillar": stats["latest_pillar"],
                         "next_open_slot": next_slot.isoformat(timespec="seconds") if next_slot else None,
                         "rate_guard": {"ok": ok_rate, "reason": reason, **meta},
                         "eligible_queue_count": plan["eligible_count"],
+                        "by_pillar_counts": plan["by_pillar_counts"],
                         "next_candidate": plan["selected"]["item_id"] if plan["selected"] else None,
                         "pin_due_count": len(pin_due),
                         "outbox_pending": d.provider.pending_outbox_count(),
@@ -246,10 +263,19 @@ class MultiAccountBilibiliSupervisor:
             aid = acct["account_id"]
             try:
                 bindings = d.provider.list_bindings()
-                stats = summarize_published_bindings(bindings)
+                stats = summarize_published_bindings(
+                    bindings,
+                    pillar_order=d.pillar_order,
+                    pillar_hints=d.pillar_hints,
+                )
                 next_slot = find_next_open_slot(stats["occupied_dates"], slot_hour=d.slot_hour, slot_minute=d.slot_minute)
                 cands = d.provider.peek_candidates(action_kinds=["publish_new"], limit=64)
-                plan = select_next_candidate(cands, latest_pillar=stats["latest_pillar"])
+                plan = select_next_candidate(
+                    cands,
+                    latest_pillar=stats["latest_pillar"],
+                    pillar_order=d.pillar_order,
+                    pillar_hints=d.pillar_hints,
+                )
                 rows.append(
                     {
                         "account_id": aid,

@@ -142,12 +142,29 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             sup.close()
 
+    accts_root_single = Path(args.accounts_root).expanduser() if args.accounts_root else default_accounts_root()
+    single_pillar_order: tuple[str, ...] | None = None
+    single_pillar_hints: dict[str, tuple[str, ...]] | None = None
+    if accts_root_single.is_dir() and args.account and args.account != "default":
+        try:
+            matched_accts = discover_bilibili_accounts(accts_root_single, requested=[args.account])
+            if matched_accts:
+                single_pillar_order = matched_accts[0].get("pillar_order")
+                single_pillar_hints = matched_accts[0].get("pillar_hints")
+        except Exception:
+            pass
+
     provider, outbox = _build_provider(args, state_dir)
     runner = BiliupRunner(biliup_bin=args.biliup_bin, cookie_file=args.cookie_file)
+    pillar_kwargs: dict[str, Any] = (
+        {"pillar_order": single_pillar_order, "pillar_hints": single_pillar_hints}
+        if single_pillar_order
+        else {}
+    )
     try:
         if args.cmd == "status":
             bindings = provider.list_bindings()
-            stats = summarize_published_bindings(bindings)
+            stats = summarize_published_bindings(bindings, **pillar_kwargs)
             next_slot = find_next_open_slot(stats["occupied_dates"], slot_hour=args.slot_hour, slot_minute=args.slot_minute)
             ok_rate, reason, meta = check_rate_guard(
                 bindings,
@@ -156,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
                 min_interval_minutes=args.min_interval_min,
             )
             cands = provider.peek_candidates(action_kinds=["publish_new"], limit=64)
-            plan = select_next_candidate(cands, latest_pillar=stats["latest_pillar"])
+            plan = select_next_candidate(cands, latest_pillar=stats["latest_pillar"], **pillar_kwargs)
             pin_due = select_pin_eligible(bindings)
             out: dict[str, Any] = {
                 "ok": True,
@@ -179,10 +196,10 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "plan":
             bindings = provider.list_bindings()
-            stats = summarize_published_bindings(bindings)
+            stats = summarize_published_bindings(bindings, **pillar_kwargs)
             next_slot = find_next_open_slot(stats["occupied_dates"], slot_hour=args.slot_hour, slot_minute=args.slot_minute)
             cands = provider.peek_candidates(action_kinds=["publish_new"], limit=64)
-            plan = select_next_candidate(cands, latest_pillar=stats["latest_pillar"])
+            plan = select_next_candidate(cands, latest_pillar=stats["latest_pillar"], **pillar_kwargs)
             print(
                 json.dumps(
                     {
@@ -214,6 +231,8 @@ def main(argv: list[str] | None = None) -> int:
             min_interval_minutes=args.min_interval_min,
             line=args.line,
             submit=args.submit,
+            pillar_order=single_pillar_order,
+            pillar_hints=single_pillar_hints,
         )
         if args.cmd == "pin-pending":
             print(json.dumps(daemon.run_pin_pending(), ensure_ascii=False, indent=2))
