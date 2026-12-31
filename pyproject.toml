@@ -16,3 +16,8 @@ bili-ops = "bilibili_steward.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+norecursedirs = [".*", "build", "dist", ".worktrees"]
