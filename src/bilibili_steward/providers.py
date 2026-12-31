@@ -94,6 +94,8 @@ class LocalQueueTaskProvider:
                     "item_id": str(it.get("item_id") or it.get("work_id") or ek),
                     "action_kind": act,
                     "pillar_id": it.get("pillar_id"),
+                    "wave_id": it.get("wave_id"),
+                    "unlock_order": it.get("unlock_order"),
                     "composition_mode": it.get("composition_mode") or "",
                     "source_rel_dir": str(it.get("source_rel_dir") or ""),
                     "input_payload": dict(it),
@@ -194,12 +196,48 @@ class MatrixHttpTaskProvider:
         target_platform: str = "bilibili",
         hub_client: MatrixHubClient,
         outbox: StewardOutbox,
+        account_dir: Path | None = None,
     ) -> None:
         self.account_id = str(account_id).strip()
         self.channel_id = str(channel_id).strip()
         self.target_platform = str(target_platform).strip()
         self.hub = hub_client
         self.outbox = outbox
+        self.account_dir = Path(account_dir).expanduser() if account_dir else None
+        self._work_meta_cache: dict[str, tuple[int, dict[str, Any]]] = {}
+
+    def _load_local_work_meta(self, ident: str) -> dict[str, Any]:
+        """Enrich `:18950` leases/bindings with declarative `.bili.json` SSOT metadata when mounted locally."""
+        if self.account_dir is None:
+            return {}
+        wid = str(ident or "").strip()
+        if ":" in wid:
+            wid = wid.rsplit(":", 1)[-1]
+        if not wid:
+            return {}
+        wp = self.account_dir / "bilibili" / f"{wid}.bili.json"
+        try:
+            st_ns = wp.stat().st_mtime_ns
+        except OSError:
+            return {}
+        cached = self._work_meta_cache.get(wid)
+        if cached is not None and cached[0] == st_ns:
+            return cached[1]
+        try:
+            doc = json.loads(wp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(doc, dict):
+            return {}
+        meta = {
+            "work_id": str(doc.get("work_id") or wid),
+            "pillar_id": doc.get("pillar_id") or doc.get("editorial_pillar"),
+            "wave_id": doc.get("wave_id"),
+            "unlock_order": doc.get("unlock_order"),
+            "composition_mode": doc.get("composition_mode") or "",
+        }
+        self._work_meta_cache[wid] = (st_ns, meta)
+        return meta
 
     def list_bindings(self) -> list[dict[str, Any]]:
         code, resp = self.hub.get_json(
@@ -213,7 +251,25 @@ class MatrixHttpTaskProvider:
         )
         if code != 200 or not resp.get("ok"):
             return []
-        return [dict(x) for x in (resp.get("items") or []) if isinstance(x, dict)]
+        out: list[dict[str, Any]] = []
+        for x in resp.get("items") or []:
+            if not isinstance(x, dict):
+                continue
+            row = dict(x)
+            meta = self._load_local_work_meta(
+                str(row.get("item_id") or row.get("work_id") or row.get("episode_key") or "")
+            )
+            if meta:
+                if not row.get("item_id"):
+                    row["item_id"] = meta["work_id"]
+                if not row.get("pillar_id") and meta.get("pillar_id"):
+                    row["pillar_id"] = meta["pillar_id"]
+                if not row.get("wave_id") and meta.get("wave_id"):
+                    row["wave_id"] = meta["wave_id"]
+                if row.get("unlock_order") is None and meta.get("unlock_order") is not None:
+                    row["unlock_order"] = meta["unlock_order"]
+            out.append(row)
+        return out
 
     def peek_candidates(self, *, action_kinds: list[str] | None = None, limit: int = 64) -> list[dict[str, Any]]:
         kinds_str = ",".join(action_kinds or ["publish_new"])
@@ -232,12 +288,30 @@ class MatrixHttpTaskProvider:
         out: list[dict[str, Any]] = []
         for row in resp.get("leases") or []:
             inp = row.get("input_payload") or {}
+            ek_tail = str(row.get("episode_key") or "").rsplit(":", 1)[-1]
+            item_id = str(inp.get("item_id") or row.get("item_id") or ek_tail or "")
+            meta = self._load_local_work_meta(item_id or str(row.get("episode_key") or ""))
             out.append(
                 {
                     **row,
-                    "item_id": str(inp.get("item_id") or row.get("item_id") or ""),
-                    "pillar_id": row.get("pillar_id") or inp.get("pillar_id"),
-                    "composition_mode": str(row.get("composition_mode") or inp.get("composition_mode") or ""),
+                    "item_id": item_id or str(meta.get("work_id") or ""),
+                    "pillar_id": row.get("pillar_id") or inp.get("pillar_id") or meta.get("pillar_id"),
+                    "wave_id": row.get("wave_id") or inp.get("wave_id") or meta.get("wave_id"),
+                    "unlock_order": (
+                        row.get("unlock_order")
+                        if row.get("unlock_order") is not None
+                        else (
+                            inp.get("unlock_order")
+                            if inp.get("unlock_order") is not None
+                            else meta.get("unlock_order")
+                        )
+                    ),
+                    "composition_mode": str(
+                        row.get("composition_mode")
+                        or inp.get("composition_mode")
+                        or meta.get("composition_mode")
+                        or ""
+                    ),
                     "source_rel_dir": str(inp.get("source_rel_dir") or row.get("source_rel_dir") or ""),
                     "title": str(inp.get("title") or row.get("title") or ""),
                 }

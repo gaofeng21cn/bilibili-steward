@@ -79,6 +79,7 @@ def discover_bilibili_accounts(
         pillar_order, pillar_hints = parse_account_pillar_config(bili)
         found[acct_id] = {
             "account_id": acct_id,
+            "account_dir": ap.parent,
             "display_name": str(bili.get("display_name") or doc.get("display_name") or acct_id),
             "status": raw_status or ("active" if enabled else "standby"),
             "enabled": enabled,
@@ -150,6 +151,7 @@ class MultiAccountBilibiliSupervisor:
                     target_platform="bilibili",
                     hub_client=client,
                     outbox=outbox,
+                    account_dir=acct.get("account_dir"),
                 )
             if outbox is not None:
                 self._outboxes.append(outbox)

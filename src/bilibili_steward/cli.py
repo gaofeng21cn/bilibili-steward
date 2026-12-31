@@ -30,7 +30,12 @@ def _default_state_dir() -> Path:
     return Path(os.environ.get("BILI_OPS_STATE_DIR") or (Path.home() / ".local/share/bilibili-steward")).expanduser()
 
 
-def _build_provider(args: argparse.Namespace, state_dir: Path) -> tuple[TaskProvider, StewardOutbox | None]:
+def _build_provider(
+    args: argparse.Namespace,
+    state_dir: Path,
+    *,
+    account_dir: Path | None = None,
+) -> tuple[TaskProvider, StewardOutbox | None]:
     if args.provider == "local-queue":
         if not args.queue:
             raise ValueError("--queue is required when --provider local-queue")
@@ -44,6 +49,7 @@ def _build_provider(args: argparse.Namespace, state_dir: Path) -> tuple[TaskProv
             target_platform="bilibili",
             hub_client=client,
             outbox=outbox,
+            account_dir=account_dir,
         ),
         outbox,
     )
@@ -145,16 +151,18 @@ def main(argv: list[str] | None = None) -> int:
     accts_root_single = Path(args.accounts_root).expanduser() if args.accounts_root else default_accounts_root()
     single_pillar_order: tuple[str, ...] | None = None
     single_pillar_hints: dict[str, tuple[str, ...]] | None = None
+    single_account_dir: Path | None = None
     if accts_root_single.is_dir() and args.account and args.account != "default":
         try:
             matched_accts = discover_bilibili_accounts(accts_root_single, requested=[args.account])
             if matched_accts:
                 single_pillar_order = matched_accts[0].get("pillar_order")
                 single_pillar_hints = matched_accts[0].get("pillar_hints")
+                single_account_dir = matched_accts[0].get("account_dir")
         except Exception:
             pass
 
-    provider, outbox = _build_provider(args, state_dir)
+    provider, outbox = _build_provider(args, state_dir, account_dir=single_account_dir)
     runner = BiliupRunner(biliup_bin=args.biliup_bin, cookie_file=args.cookie_file)
     pillar_kwargs: dict[str, Any] = (
         {"pillar_order": single_pillar_order, "pillar_hints": single_pillar_hints}

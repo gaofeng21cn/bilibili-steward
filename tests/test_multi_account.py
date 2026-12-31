@@ -229,6 +229,112 @@ class TestMultiAccountSupervisor(unittest.TestCase):
             finally:
                 sup.close()
 
+    def test_wave_barrier_and_unlock_order_with_matrix_http_local_meta(self) -> None:
+        from bilibili_steward.outbox import StewardOutbox
+        from bilibili_steward.providers import MatrixHttpTaskProvider
+        from bilibili_steward.scheduler import select_next_candidate
+
+        pillar_order = (
+            "M2_body_bug_standup",
+            "M1_medical_detective",
+            "M4_cantonese_bilingual_special",
+            "M3_endocrine_family_bible",
+        )
+        wave1_remaining = [
+            ("drmie_l03_sleep_and_dementia_care", "M3_endocrine_family_bible"),
+            ("drmie_n03_quackery_archaeology_standup_s01", "M2_body_bug_standup"),
+            ("drmie_n05_everyday_physiology_lab_s107", "M1_medical_detective"),
+            ("drmie_y02_cantonese_teahouse_storyteller_s03", "M4_cantonese_bilingual_special"),
+            ("drmie_l04_myopia_and_oral_health", "M3_endocrine_family_bible"),
+            ("drmie_n04_evolutionary_body_guide_duet_s01", "M2_body_bug_standup"),
+            ("drmie_l05_osteoarthritis_and_axspa", "M3_endocrine_family_bible"),
+            ("drmie_l06_home_first_aid_eye_ent", "M3_endocrine_family_bible"),
+            ("drmie_l07_adult_vaccines_home_medbox", "M3_endocrine_family_bible"),
+        ]
+        wave2_handbooks = [
+            ("drmie_m04_hashimoto_hypothyroidism_and_graves_hyperthyroidism", 1),
+            ("drmie_m03_thyroid_nodules_tirads_and_function_report", 2),
+            ("drmie_m02_t2d_remission_cgm_and_hypoglycemia", 3),
+            ("drmie_m06_osteoporosis_calcium_vitamin_d_and_sarcopenia", 4),
+            ("drmie_m07_pcos_menstrual_endocrine_and_reproductive_health", 5),
+            ("drmie_m05_visceral_fat_masld_and_scientific_weight_loss", 6),
+            ("drmie_m01_insulin_resistance_prediabetes_reversal", 7),
+            ("drmie_m08_cardiorenal_metabolic_axis_bp_lipids_uric_acid", 8),
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            acct_dir = Path(td) / "accounts" / "dr-mie"
+            bili_dir = acct_dir / "bilibili"
+            bili_dir.mkdir(parents=True)
+            for wid, pid in wave1_remaining:
+                (bili_dir / f"{wid}.bili.json").write_text(
+                    json.dumps({"work_id": wid, "pillar_id": pid, "wave_id": "Wave 1"}),
+                    encoding="utf-8",
+                )
+            for wid, uo in wave2_handbooks:
+                (bili_dir / f"{wid}.bili.json").write_text(
+                    json.dumps(
+                        {
+                            "work_id": wid,
+                            "pillar_id": "M3_endocrine_family_bible",
+                            "wave_id": "Wave 2",
+                            "unlock_order": uo,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+            class _StubHub:
+                configured = True
+
+                def get_json(self, route: str, params: dict | None = None):
+                    if route == "/v1/leases/peek":
+                        leases = [
+                            {
+                                "episode_key": f"dr-mie:bilibili-longform:{wid}",
+                                "action_kind": "publish_new",
+                                "input_payload": {"item_id": wid},
+                            }
+                            for wid in (
+                                [w for w, _ in reversed(wave2_handbooks)]
+                                + [w for w, _ in reversed(wave1_remaining)]
+                            )
+                        ]
+                        return 200, {"ok": True, "leases": leases}
+                    return 200, {"ok": True, "items": []}
+
+                def post_json(self, route: str, payload: dict):
+                    return 200, {"ok": True}
+
+            ob = StewardOutbox(Path(td) / "ob.sqlite", _StubHub())  # type: ignore[arg-type]
+            try:
+                prov = MatrixHttpTaskProvider(
+                    account_id="dr-mie",
+                    hub_client=_StubHub(),  # type: ignore[arg-type]
+                    outbox=ob,
+                    account_dir=acct_dir,
+                )
+                pool = prov.peek_candidates(action_kinds=["publish_new"], limit=64)
+                self.assertEqual(len(pool), 17)
+
+                drained: list[str] = []
+                cur_pillar: str | None = "M4_cantonese_bilingual_special"
+                rem = list(pool)
+                while rem:
+                    p = select_next_candidate(rem, latest_pillar=cur_pillar, pillar_order=pillar_order)
+                    sel = p["selected"]
+                    self.assertIsNotNone(sel)
+                    drained.append(sel["item_id"])
+                    cur_pillar = sel["pillar_id"]
+                    rem = [c for c in rem if c["item_id"] != sel["item_id"]]
+
+                self.assertEqual(
+                    drained,
+                    [w for w, _ in wave1_remaining] + [w for w, _ in wave2_handbooks],
+                )
+            finally:
+                ob.close()
+
     def test_cli_status_accounts_auto(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "accounts"

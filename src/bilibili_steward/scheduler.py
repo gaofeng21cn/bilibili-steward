@@ -136,9 +136,43 @@ def classify_pillar(
     return eff_order[-1]
 
 
-def item_sort_key(item: dict[str, Any]) -> tuple[int, int, str]:
-    """Prefer standalone `bilibili_native`, then flagship narrative (`_n`/`_y`), then handbooks (`bili_`/`_l`), then bilingual (`_e`)."""
-    wid = str(item.get("item_id") or item.get("work_id") or "").strip()
+def wave_rank_of(item: dict[str, Any]) -> int:
+    """Resolve integer wave rank (`1` for Wave 1, `2` for Wave 2, etc.) with `_mXX_` fallback."""
+    inp = item.get("input_payload") if isinstance(item.get("input_payload"), dict) else {}
+    raw_wave = str(item.get("wave_id") or inp.get("wave_id") or "").strip()
+    if raw_wave:
+        m_wave = re.search(r"(\d+)", raw_wave)
+        if m_wave:
+            return int(m_wave.group(1))
+    ident = str(
+        item.get("item_id")
+        or item.get("work_id")
+        or item.get("episode_key")
+        or inp.get("item_id")
+        or ""
+    ).strip()
+    if re.search(r"(?:^|:|_)drmie_m\d+_|_m\d+_", ident.lower()):
+        return 2
+    return 1
+
+
+def unlock_order_of(item: dict[str, Any]) -> int:
+    """Resolve explicit intra-wave `unlock_order` (`1..N`), defaulting to `999999`."""
+    inp = item.get("input_payload") if isinstance(item.get("input_payload"), dict) else {}
+    raw_uo = item.get("unlock_order") if item.get("unlock_order") is not None else inp.get("unlock_order")
+    if raw_uo is not None and str(raw_uo).strip() != "":
+        try:
+            return int(raw_uo)
+        except (TypeError, ValueError):
+            pass
+    return 999999
+
+
+def item_sort_key(item: dict[str, Any]) -> tuple[int, int, int, int, str]:
+    """Order by `(wave_rank, tier, unlock_order, numeric_id, work_id)`."""
+    wid = str(item.get("item_id") or item.get("work_id") or item.get("episode_key") or "").strip()
+    if ":" in wid:
+        wid = wid.rsplit(":", 1)[-1]
     inp = item.get("input_payload") if isinstance(item.get("input_payload"), dict) else {}
     mode = str(item.get("composition_mode") or inp.get("composition_mode") or "").strip().lower()
     if mode == "bilibili_native" or wid.startswith("native_"):
@@ -153,7 +187,7 @@ def item_sort_key(item: dict[str, Any]) -> tuple[int, int, str]:
     if not m:
         m = re.search(r"_[a-z](\d+)_", wid)
     num = int(m.group(1)) if m else 999999
-    return (tier, num, wid)
+    return (wave_rank_of(item), tier, unlock_order_of(item), num, wid)
 
 
 def summarize_published_bindings(
@@ -292,9 +326,10 @@ def select_next_candidate(
     pillar_order: tuple[str, ...] = DEFAULT_PILLAR_ORDER,
     pillar_hints: dict[str, tuple[str, ...]] | None = None,
 ) -> dict[str, Any]:
-    """Select next candidate by round-robin across pillars with `bilibili_native` / flagship priority."""
+    """Select next candidate with strict active-wave barrier, 4-pillar round-robin, and `unlock_order` priority."""
     eff_order = pillar_order or DEFAULT_PILLAR_ORDER
-    buckets: dict[str, list[dict[str, Any]]] = {p: [] for p in eff_order}
+    all_buckets: dict[str, list[dict[str, Any]]] = {p: [] for p in eff_order}
+    enriched_all: list[dict[str, Any]] = []
     for cand in candidates:
         inp = cand.get("input_payload") if isinstance(cand.get("input_payload"), dict) else {}
         ident = str(cand.get("item_id") or cand.get("work_id") or cand.get("episode_key") or "")
@@ -305,10 +340,18 @@ def select_next_candidate(
             pillar_order=eff_order,
             pillar_hints=pillar_hints,
         )
-        enriched = {**cand, "pillar_id": pillar}
-        buckets.setdefault(pillar, []).append(enriched)
-    for pillar in buckets:
-        buckets[pillar].sort(key=item_sort_key)
+        w_rank = wave_rank_of(cand)
+        enriched = {**cand, "pillar_id": pillar, "wave_rank": w_rank}
+        enriched_all.append(enriched)
+        all_buckets.setdefault(pillar, []).append(enriched)
+
+    active_wave: int | None = min((c["wave_rank"] for c in enriched_all), default=None)
+    active_buckets: dict[str, list[dict[str, Any]]] = {p: [] for p in eff_order}
+    for enriched in enriched_all:
+        if active_wave is not None and enriched["wave_rank"] == active_wave:
+            active_buckets.setdefault(enriched["pillar_id"], []).append(enriched)
+    for pillar in active_buckets:
+        active_buckets[pillar].sort(key=item_sort_key)
 
     if latest_pillar in eff_order:
         idx = eff_order.index(latest_pillar)
@@ -318,16 +361,19 @@ def select_next_candidate(
 
     selected: dict[str, Any] | None = None
     for pillar in order:
-        if buckets.get(pillar):
-            selected = buckets[pillar][0]
+        if active_buckets.get(pillar):
+            selected = active_buckets[pillar][0]
             break
 
     return {
         "selected": selected,
         "pillar_order": order,
         "latest_pillar": latest_pillar,
+        "active_wave_rank": active_wave,
+        "active_wave_eligible_count": sum(len(active_buckets.get(p) or []) for p in eff_order),
+        "active_wave_by_pillar_counts": {p: len(active_buckets.get(p) or []) for p in eff_order},
         "eligible_count": len(candidates),
-        "by_pillar_counts": {p: len(buckets.get(p) or []) for p in eff_order},
+        "by_pillar_counts": {p: len(all_buckets.get(p) or []) for p in eff_order},
     }
 
 
