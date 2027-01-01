@@ -362,16 +362,52 @@ class MatrixHttpTaskProvider:
             },
         )
 
-    def fetch_manifest(self, item_or_binding: dict[str, Any]) -> dict[str, Any] | None:
-        rel_dir = str(
-            item_or_binding.get("source_rel_dir")
-            or (item_or_binding.get("input_payload") or {}).get("source_rel_dir")
-            or ""
-        ).strip().rstrip("/")
+    def _resolve_manifest_uri(self, item_or_binding: dict[str, Any]) -> str:
+        inp = item_or_binding.get("input_payload") or {}
+        raw = str(item_or_binding.get("manifest_uri") or inp.get("manifest_uri") or "").strip().lstrip("/")
+        if raw:
+            segs = raw.split("/")
+            if "\\" in raw or raw.startswith("~") or any(not s or s in (".", "..") for s in segs):
+                return ""
+            return raw
+        rel_dir = str(item_or_binding.get("source_rel_dir") or inp.get("source_rel_dir") or "").strip().rstrip("/")
         if not rel_dir:
+            return ""
+        return f"{rel_dir}/work_build_manifest.json"
+
+    def fetch_manifest(self, item_or_binding: dict[str, Any]) -> dict[str, Any] | None:
+        import hashlib
+        manifest_uri = self._resolve_manifest_uri(item_or_binding)
+        if not manifest_uri:
             return None
-        code, doc = self.hub.fetch_artifact_json(f"{rel_dir}/work_build_manifest.json")
+        inp = item_or_binding.get("input_payload") or {}
+        expected_sha = str(
+            item_or_binding.get("bundle_manifest_sha256")
+            or inp.get("bundle_manifest_sha256")
+            or ""
+        ).strip().lower()
+        if expected_sha and hasattr(self.hub, "download_artifact_to_file"):
+            with tempfile.TemporaryDirectory(prefix="bili-manifest-") as td:
+                dst = Path(td) / "manifest.json"
+                dl = self.hub.download_artifact_to_file(manifest_uri, dst, expected_sha256=expected_sha)
+                if not dl.get("ok"):
+                    return None
+                try:
+                    doc = json.loads(dst.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    return None
+                if isinstance(doc, dict) and doc:
+                    doc.setdefault("_manifest_uri", manifest_uri)
+                    doc.setdefault("_manifest_sha256", dl.get("sha256"))
+                    return doc
+                return None
+        code, doc = self.hub.fetch_artifact_json(manifest_uri)
         if code == 200 and isinstance(doc, dict) and doc:
+            if expected_sha:
+                # Fallback check if hub double doesn't implement download_artifact_to_file
+                raw = json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                if hashlib.sha256(raw).hexdigest().lower() != expected_sha:
+                    return None
             return doc
         return None
 
@@ -384,6 +420,7 @@ class MatrixHttpTaskProvider:
         include_video: bool = True,
         include_cover: bool = True,
     ) -> dict[str, Any]:
+        import shutil
         rel_dir = str(
             item.get("source_rel_dir")
             or (item.get("input_payload") or {}).get("source_rel_dir")
@@ -405,34 +442,54 @@ class MatrixHttpTaskProvider:
         cov_sha = str((files.get(cov_name) or {}).get("sha256") or "").strip() or None if cov_name else None
 
         work_dir = Path(tempfile.mkdtemp(prefix="bili-stage-", dir=str(scratch_dir)))
-        out: dict[str, Any] = {
-            "ok": True,
-            "stage_dir": work_dir,
-            "cleanup": True,
-        }
-        vid_dst: Path | None = None
-        if include_video:
-            vid_dst = work_dir / vid_name
-            v_res = self.hub.download_artifact_to_file(f"{rel_dir}/{vid_name}", vid_dst, expected_sha256=vid_sha)
-            if not v_res.get("ok"):
-                return {"ok": False, "error": f"video_download_failed:{v_res}"}
-            out["video_path"] = vid_dst
-            out["video_sha256"] = v_res["sha256"]
-        if include_cover:
-            cov_dst = work_dir / cov_name
-            c_res = self.hub.download_artifact_to_file(f"{rel_dir}/{cov_name}", cov_dst, expected_sha256=cov_sha)
-            if not c_res.get("ok"):
-                if vid_dst is not None:
-                    vid_dst.unlink(missing_ok=True)
-                return {"ok": False, "error": f"cover_download_failed:{c_res}"}
-            out["cover_path"] = cov_dst
-            out["cover_sha256"] = c_res["sha256"]
-        return out
+        cleanup_needed = True
+        try:
+            out: dict[str, Any] = {
+                "ok": True,
+                "stage_dir": work_dir,
+                "cleanup": True,
+            }
+            if include_video:
+                vid_dst = work_dir / vid_name
+                v_res = self.hub.download_artifact_to_file(f"{rel_dir}/{vid_name}", vid_dst, expected_sha256=vid_sha)
+                if not v_res.get("ok"):
+                    return {"ok": False, "error": f"video_download_failed:{v_res}"}
+                out["video_path"] = vid_dst
+                out["video_sha256"] = v_res["sha256"]
+            if include_cover:
+                cov_dst = work_dir / cov_name
+                c_res = self.hub.download_artifact_to_file(f"{rel_dir}/{cov_name}", cov_dst, expected_sha256=cov_sha)
+                if not c_res.get("ok"):
+                    return {"ok": False, "error": f"cover_download_failed:{c_res}"}
+                out["cover_path"] = cov_dst
+                out["cover_sha256"] = c_res["sha256"]
+            cleanup_needed = False
+            return out
+        finally:
+            if cleanup_needed:
+                shutil.rmtree(work_dir, ignore_errors=True)
 
     def record_publish_ack(self, payload: dict[str, Any]) -> dict[str, Any]:
+        import hashlib
         idem = str(payload.get("idempotency_key") or "").strip()
         if not idem:
-            idem = f"bili:{payload.get('episode_key')}:{payload.get('note_id')}:{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d%H%M%S')}"
+            acct = str(payload.get("account_id") or "").strip()
+            act = str(payload.get("action_kind") or "publish_new").strip() or "publish_new"
+            seed_obj: dict[str, Any] = {
+                "account_id": acct,
+                "action_kind": act,
+                "episode_key": str(payload.get("episode_key") or "").strip(),
+                "lease_id": str(payload.get("lease_id") or "").strip(),
+                "live_cover_sha256": str(payload.get("live_cover_sha256") or "").strip()[:24],
+                "live_video_sha256": str(payload.get("live_video_sha256") or "").strip()[:24],
+                "note_id": str(payload.get("note_id") or "").strip(),
+            }
+            copy_sha = str(payload.get("live_copy_sha256") or "").strip()[:24]
+            if copy_sha:
+                seed_obj["live_copy_sha256"] = copy_sha
+            canonical = json.dumps(seed_obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+            idem = f"puback:{acct}:{act}:{digest}"
             payload = {**payload, "idempotency_key": idem}
         return self.outbox.enqueue_and_flush(
             idempotency_key=idem,

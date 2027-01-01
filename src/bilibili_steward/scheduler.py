@@ -266,18 +266,21 @@ def check_rate_guard(
     now = (now_dt or dt.datetime.now(CST)).astimezone(CST)
     stats = summarize_published_bindings(bindings)
     sub_times: list[dt.datetime] = stats["submission_times"]
+    past_sub_times = [t for t in sub_times if t <= now]
+    future_sub_count = len(sub_times) - len(past_sub_times)
     cutoff = now - dt.timedelta(hours=24)
-    rolling_count = sum(1 for t in sub_times if cutoff < t <= now)
+    rolling_count = sum(1 for t in past_sub_times if t > cutoff)
     meta: dict[str, Any] = {
         "rolling_24h_submissions": rolling_count,
         "max_submissions_per_24h": max_submissions_per_24h,
         "min_interval_minutes": min_interval_minutes,
-        "latest_submission_at": sub_times[-1].isoformat(timespec="seconds") if sub_times else None,
+        "latest_submission_at": past_sub_times[-1].isoformat(timespec="seconds") if past_sub_times else None,
+        "ignored_future_submissions": future_sub_count,
     }
     if rolling_count >= max_submissions_per_24h:
         return False, f"rolling_24h_submission_cap_reached ({rolling_count}/{max_submissions_per_24h})", meta
-    if sub_times:
-        elapsed_min = (now - sub_times[-1]).total_seconds() / 60.0
+    if past_sub_times:
+        elapsed_min = (now - past_sub_times[-1]).total_seconds() / 60.0
         meta["elapsed_since_last_min"] = round(elapsed_min, 1)
         if elapsed_min < min_interval_minutes:
             return (

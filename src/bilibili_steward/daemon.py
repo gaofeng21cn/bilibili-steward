@@ -493,7 +493,7 @@ class BilibiliStewardDaemon:
                 eff_sched = dtime_iso if dtime_ts is not None else (str(live_binding.get("scheduled_publish_at") or "").strip() or None)
                 self.provider.record_publish_ack(
                     {
-                        "idempotency_key": f"bili-swap-cover:{lease['episode_key']}:{bvid}:{cov_sha[:12]}",
+                        "idempotency_key": f"bili-swap-cover:{lease['episode_key']}:{bvid}:{cov_sha[:24]}",
                         "lease_id": lease.get("lease_id"),
                         "claim_token": lease.get("claim_token"),
                         "episode_key": lease["episode_key"],
@@ -589,7 +589,7 @@ class BilibiliStewardDaemon:
                 eff_sched = dtime_iso if dtime_ts is not None else (str(live_binding.get("scheduled_publish_at") or "").strip() or None)
                 self.provider.record_publish_ack(
                     {
-                        "idempotency_key": f"bili-swap:{lease['episode_key']}:{bvid}:{vid_sha[:12]}",
+                        "idempotency_key": f"bili-swap:{lease['episode_key']}:{bvid}:{vid_sha[:24]}",
                         "lease_id": lease.get("lease_id"),
                         "claim_token": lease.get("claim_token"),
                         "episode_key": lease["episode_key"],
