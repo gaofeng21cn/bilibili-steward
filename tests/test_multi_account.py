@@ -49,10 +49,10 @@ class _FakeProvider:
             raise RuntimeError("simulated_account_a_failure")
         return list(self._bindings)
 
-    def peek_candidates(self, *, action_kinds, limit=64):
+    def peek_candidates(self, *, action_kinds, limit=256):
         if "publish_new" not in (action_kinds or []):
             return []
-        return list(self._candidates)
+        return list(self._candidates)[:limit]
 
     def claim_item(self, cand, *, worker_node, ttl_sec=1200):
         self.claims += 1
@@ -314,7 +314,7 @@ class TestMultiAccountSupervisor(unittest.TestCase):
                     outbox=ob,
                     account_dir=acct_dir,
                 )
-                pool = prov.peek_candidates(action_kinds=["publish_new"], limit=64)
+                pool = prov.peek_candidates(action_kinds=["publish_new"], limit=256)
                 self.assertEqual(len(pool), 17)
 
                 drained: list[str] = []
@@ -332,6 +332,100 @@ class TestMultiAccountSupervisor(unittest.TestCase):
                     drained,
                     [w for w, _ in wave1_remaining] + [w for w, _ in wave2_handbooks],
                 )
+            finally:
+                ob.close()
+
+    def test_peek_candidates_256_window_preserves_native_flagship_beyond_64(self) -> None:
+        from bilibili_steward.outbox import StewardOutbox
+        from bilibili_steward.providers import MatrixHttpTaskProvider
+        from bilibili_steward.scheduler import select_next_candidate
+
+        pillar_order = (
+            "P1_archaeology_forensics",
+            "P2_engineering_urban",
+            "P3_everyday_material_culture",
+            "P4_institution_society",
+            "P5_language_script",
+        )
+        omnibus_ids = [f"bili_{i:03d}_series_s01" for i in range(14, 87)]
+        native_id = "native_003_urban_infrastructure_28m"
+        all_work_ids = omnibus_ids + [native_id]
+        self.assertEqual(len(all_work_ids), 74)
+
+        with tempfile.TemporaryDirectory() as td:
+            acct_dir = Path(td) / "accounts" / "sample-studio"
+            bili_dir = acct_dir / "bilibili"
+            bili_dir.mkdir(parents=True)
+            for idx, wid in enumerate(omnibus_ids):
+                pid = pillar_order[idx % len(pillar_order)]
+                (bili_dir / f"{wid}.bili.json").write_text(
+                    json.dumps(
+                        {
+                            "work_id": wid,
+                            "pillar_id": pid,
+                            "composition_mode": "reauthored_omnibus",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            (bili_dir / f"{native_id}.bili.json").write_text(
+                json.dumps(
+                    {
+                        "work_id": native_id,
+                        "pillar_id": "P2_engineering_urban",
+                        "composition_mode": "bilibili_native",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            observed_limits: list[int] = []
+
+            class _StubHub74:
+                configured = True
+
+                def get_json(self, route: str, params: dict | None = None):
+                    if route == "/v1/leases/peek":
+                        lim = int((params or {}).get("limit") or 2)
+                        observed_limits.append(lim)
+                        leases = [
+                            {
+                                "episode_key": f"sample-studio:bilibili-longform:{wid}",
+                                "action_kind": "publish_new",
+                                "input_payload": {"item_id": wid},
+                            }
+                            for wid in all_work_ids[:lim]
+                        ]
+                        return 200, {"ok": True, "leases": leases}
+                    return 200, {"ok": True, "items": []}
+
+                def post_json(self, route: str, payload: dict):
+                    return 200, {"ok": True}
+
+            ob = StewardOutbox(Path(td) / "ob74.sqlite", _StubHub74())  # type: ignore[arg-type]
+            try:
+                prov = MatrixHttpTaskProvider(
+                    account_id="sample-studio",
+                    hub_client=_StubHub74(),  # type: ignore[arg-type]
+                    outbox=ob,
+                    account_dir=acct_dir,
+                )
+                pool = prov.peek_candidates(action_kinds=["publish_new"])
+                self.assertEqual(observed_limits, [256])
+                self.assertEqual(len(pool), 74)
+
+                prov.peek_candidates(action_kinds=["publish_new"], limit=500)
+                self.assertEqual(observed_limits[-1], 256)
+
+                plan = select_next_candidate(
+                    pool,
+                    latest_pillar="P1_archaeology_forensics",
+                    pillar_order=pillar_order,
+                )
+                self.assertEqual(plan["eligible_count"], 74)
+                self.assertIsNotNone(plan["selected"])
+                self.assertEqual(plan["selected"]["item_id"], native_id)
+                self.assertEqual(plan["selected"]["pillar_id"], "P2_engineering_urban")
             finally:
                 ob.close()
 

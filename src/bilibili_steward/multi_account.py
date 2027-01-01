@@ -229,7 +229,7 @@ class MultiAccountBilibiliSupervisor:
                     max_submissions_per_24h=d.max_submissions_per_24h,
                     min_interval_minutes=d.min_interval_minutes,
                 )
-                cands = d.provider.peek_candidates(action_kinds=["publish_new"], limit=64)
+                cands = d.provider.peek_candidates(action_kinds=["publish_new"], limit=256)
                 plan = select_next_candidate(
                     cands,
                     latest_pillar=stats["latest_pillar"],
@@ -271,7 +271,7 @@ class MultiAccountBilibiliSupervisor:
                     pillar_hints=d.pillar_hints,
                 )
                 next_slot = find_next_open_slot(stats["occupied_dates"], slot_hour=d.slot_hour, slot_minute=d.slot_minute)
-                cands = d.provider.peek_candidates(action_kinds=["publish_new"], limit=64)
+                cands = d.provider.peek_candidates(action_kinds=["publish_new"], limit=256)
                 plan = select_next_candidate(
                     cands,
                     latest_pillar=stats["latest_pillar"],

@@ -180,7 +180,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_submissions_per_24h=args.max_per_24h,
                 min_interval_minutes=args.min_interval_min,
             )
-            cands = provider.peek_candidates(action_kinds=["publish_new"], limit=64)
+            cands = provider.peek_candidates(action_kinds=["publish_new"], limit=256)
             plan = select_next_candidate(cands, latest_pillar=stats["latest_pillar"], **pillar_kwargs)
             pin_due = select_pin_eligible(bindings)
             out: dict[str, Any] = {
@@ -206,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
             bindings = provider.list_bindings()
             stats = summarize_published_bindings(bindings, **pillar_kwargs)
             next_slot = find_next_open_slot(stats["occupied_dates"], slot_hour=args.slot_hour, slot_minute=args.slot_minute)
-            cands = provider.peek_candidates(action_kinds=["publish_new"], limit=64)
+            cands = provider.peek_candidates(action_kinds=["publish_new"], limit=256)
             plan = select_next_candidate(cands, latest_pillar=stats["latest_pillar"], **pillar_kwargs)
             print(
                 json.dumps(

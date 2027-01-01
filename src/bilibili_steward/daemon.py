@@ -216,7 +216,7 @@ class BilibiliStewardDaemon:
             for c in self.provider.peek_candidates(action_kinds=["swap_cover"], limit=32)
             if str(c.get("action_kind") or "") == "swap_cover"
         ]
-        candidates = self.provider.peek_candidates(action_kinds=["publish_new"], limit=64)
+        candidates = self.provider.peek_candidates(action_kinds=["publish_new"], limit=256)
         plan = select_next_candidate(
             candidates,
             latest_pillar=stats["latest_pillar"],

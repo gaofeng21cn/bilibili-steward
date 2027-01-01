@@ -17,7 +17,7 @@ class TaskProvider(Protocol):
 
     def list_bindings(self) -> list[dict[str, Any]]: ...
 
-    def peek_candidates(self, *, action_kinds: list[str] | None = None, limit: int = 64) -> list[dict[str, Any]]: ...
+    def peek_candidates(self, *, action_kinds: list[str] | None = None, limit: int = 256) -> list[dict[str, Any]]: ...
 
     def claim_item(self, item: dict[str, Any], *, worker_node: str, ttl_sec: int = 1200) -> dict[str, Any] | None: ...
 
@@ -76,7 +76,7 @@ class LocalQueueTaskProvider:
         doc = self._load()
         return [dict(x) for x in (doc.get("items") or []) if str(x.get("live_state") or "") == "published"]
 
-    def peek_candidates(self, *, action_kinds: list[str] | None = None, limit: int = 64) -> list[dict[str, Any]]:
+    def peek_candidates(self, *, action_kinds: list[str] | None = None, limit: int = 256) -> list[dict[str, Any]]:
         doc = self._load()
         out: list[dict[str, Any]] = []
         for it in doc.get("items") or []:
@@ -271,7 +271,7 @@ class MatrixHttpTaskProvider:
             out.append(row)
         return out
 
-    def peek_candidates(self, *, action_kinds: list[str] | None = None, limit: int = 64) -> list[dict[str, Any]]:
+    def peek_candidates(self, *, action_kinds: list[str] | None = None, limit: int = 256) -> list[dict[str, Any]]:
         kinds_str = ",".join(action_kinds or ["publish_new"])
         code, resp = self.hub.get_json(
             "/v1/leases/peek",
@@ -280,7 +280,7 @@ class MatrixHttpTaskProvider:
                 "target_platform": self.target_platform,
                 "channel_id": self.channel_id,
                 "action_kinds": kinds_str,
-                "limit": max(1, min(int(limit), 64)),
+                "limit": max(1, min(int(limit), 256)),
             },
         )
         if code != 200 or not resp.get("ok"):
