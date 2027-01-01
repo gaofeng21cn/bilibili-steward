@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import shutil
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -29,6 +30,27 @@ def default_accounts_root() -> Path:
     if env_root:
         return Path(env_root).expanduser() / "accounts"
     return Path.home() / "workspace" / "opl-ops-content-matrix.prod" / "accounts"
+
+
+def resolve_account_cookie_path(account_id: str, cfg_cookie: str = "") -> Path:
+    """Resolve cookie file path with container-friendly `BILI_OPS_COOKIES_DIR` override."""
+    cookies_dir_raw = str(os.environ.get("BILI_OPS_COOKIES_DIR") or "").strip()
+    if cookies_dir_raw:
+        cdir = Path(cookies_dir_raw).expanduser()
+        acct_under = account_id.replace("-", "_")
+        candidates = [
+            cdir / f"{account_id}.json",
+            cdir / f"bilibili_cookies_{acct_under}.json",
+        ]
+        if cfg_cookie:
+            candidates.append(cdir / Path(cfg_cookie).name)
+        for cand in candidates:
+            if cand.is_file():
+                return cand
+        return cdir / f"{account_id}.json"
+    if cfg_cookie:
+        return Path(cfg_cookie).expanduser()
+    return Path.home() / ".config" / "opl" / f"bilibili_cookies_{account_id.replace('-', '_')}.json"
 
 
 def discover_bilibili_accounts(
@@ -63,11 +85,7 @@ def discover_bilibili_accounts(
         raw_status = str(bili.get("status") or "").strip().lower()
         is_standby = (not enabled) or (raw_status == "reserved_standby" and not enabled)
         cfg_cookie = str(bili.get("cookie_file") or "").strip()
-        cookie_path = (
-            Path(cfg_cookie).expanduser()
-            if cfg_cookie
-            else (Path.home() / ".config" / "opl" / f"bilibili_cookies_{acct_id.replace('-', '_')}.json")
-        )
+        cookie_path = resolve_account_cookie_path(acct_id, cfg_cookie)
         channel_id = "bilibili-longform"
         channels = doc.get("channels")
         if isinstance(channels, dict):
@@ -158,7 +176,12 @@ class MultiAccountBilibiliSupervisor:
             if runner_factory is not None:
                 runner = runner_factory(acct)
             else:
-                eff_bin = biliup_bin or str(Path.home() / ".local/bin/biliup")
+                eff_bin = (
+                    biliup_bin
+                    or str(os.environ.get("BILI_OPS_BILIUP_BIN") or "").strip()
+                    or shutil.which("biliup")
+                    or str(Path.home() / ".local/bin/biliup")
+                )
                 runner = BiliupRunner(biliup_bin=eff_bin, cookie_file=acct["cookie_file"])
             rg = acct.get("rate_guard") or {}
             eff_max_24h = int(rg.get("max_submissions_per_24h") or max_submissions_per_24h)
