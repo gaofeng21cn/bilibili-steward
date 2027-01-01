@@ -2,12 +2,38 @@
 from __future__ import annotations
 
 import datetime as dt
+import fcntl
 import json
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Any
 
 from .hub_client import MatrixHubClient
+
+
+_PROCESS_FLUSH_LOCKS: dict[str, threading.Lock] = {}
+_PROCESS_FLUSH_LOCKS_GUARD = threading.Lock()
+
+
+def _get_process_flush_lock(db_path: Path) -> threading.Lock:
+    key = str(db_path.resolve())
+    with _PROCESS_FLUSH_LOCKS_GUARD:
+        lock = _PROCESS_FLUSH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PROCESS_FLUSH_LOCKS[key] = lock
+        return lock
+
+
+def _is_transient_episode_not_found(code: int, resp: Any) -> bool:
+    if code not in (400, 404):
+        return False
+    if isinstance(resp, dict):
+        msg = str(resp.get("error") or resp.get("message") or "")
+    else:
+        msg = str(resp or "")
+    return "episode_not_found" in msg.lower()
 
 
 def _utc_now() -> dt.datetime:
@@ -84,6 +110,21 @@ class StewardOutbox:
     def flush_pending(self, *, limit: int = 32, ignore_retry_schedule: bool = False) -> dict[str, int]:
         if not self.client.configured:
             return {"delivered": 0, "retried": 0, "failed_permanent": 0, "skipped": 1}
+        proc_lock = _get_process_flush_lock(self.db_path)
+        lock_path = Path(f"{self.db_path}.flush.lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with proc_lock:
+            with lock_path.open("a+", encoding="utf-8") as lfh:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+                try:
+                    return self._flush_pending_locked(
+                        limit=limit,
+                        ignore_retry_schedule=ignore_retry_schedule,
+                    )
+                finally:
+                    fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+    def _flush_pending_locked(self, *, limit: int = 32, ignore_retry_schedule: bool = False) -> dict[str, int]:
         now = _utc_now()
         now_iso = _utc_iso(now)
         if ignore_retry_schedule:
@@ -108,30 +149,33 @@ class StewardOutbox:
             code, resp = self.client.post_json(route, payload)
             t_iso = _utc_iso()
             if 200 <= code < 300:
-                self._conn.execute(
+                cur = self._conn.execute(
                     "UPDATE steward_outbox SET status = 'delivered', attempts = ?, last_error = NULL, updated_at = ? "
-                    "WHERE idempotency_key = ?",
+                    "WHERE idempotency_key = ? AND status = 'pending'",
                     (attempts, t_iso, idem),
                 )
-                delivered += 1
-            elif code in (400, 404, 409, 422):
+                if cur.rowcount == 1:
+                    delivered += 1
+            elif code in (400, 404, 409, 422) and not _is_transient_episode_not_found(code, resp):
                 err = json.dumps(resp, ensure_ascii=False)[:400]
-                self._conn.execute(
+                cur = self._conn.execute(
                     "UPDATE steward_outbox SET status = 'failed_permanent', attempts = ?, last_error = ?, updated_at = ? "
-                    "WHERE idempotency_key = ?",
+                    "WHERE idempotency_key = ? AND status = 'pending'",
                     (attempts, f"http_{code}:{err}", t_iso, idem),
                 )
-                failed_perm += 1
+                if cur.rowcount == 1:
+                    failed_perm += 1
             else:
                 backoff_sec = min(1800, 15 * (2 ** min(attempts, 6)))
                 retry_iso = _utc_iso(_utc_now() + dt.timedelta(seconds=backoff_sec))
                 err = json.dumps(resp, ensure_ascii=False)[:400]
-                self._conn.execute(
+                cur = self._conn.execute(
                     "UPDATE steward_outbox SET attempts = ?, next_retry_at = ?, last_error = ?, updated_at = ? "
-                    "WHERE idempotency_key = ?",
+                    "WHERE idempotency_key = ? AND status = 'pending'",
                     (attempts, retry_iso, f"http_{code}:{err}", t_iso, idem),
                 )
-                retried += 1
+                if cur.rowcount == 1:
+                    retried += 1
         return {"delivered": delivered, "retried": retried, "failed_permanent": failed_perm, "skipped": 0}
 
     def enqueue_and_flush(self, *, idempotency_key: str, route: str, payload: dict[str, Any]) -> dict[str, Any]:

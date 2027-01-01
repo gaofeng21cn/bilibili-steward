@@ -331,7 +331,7 @@ class TestBilibiliSteward(unittest.TestCase):
             self.assertEqual(s["publish_result"]["reason"], "yielded_to_swap_video")
             self.assertEqual(rep_mock.call_count, 1)
             self.assertEqual(acks[0]["action_kind"], "swap_video")
-            self.assertEqual(acks[0]["idempotency_key"], "bili-swap:demo:bili:swap_live:BV1LIVE00002:abcdef123456")
+            self.assertEqual(acks[0]["idempotency_key"], "bili-swap:demo:bili:swap_live:BV1LIVE00002:abcdef1234567890")
             self.assertEqual(acks[0]["live_video_sha256"], "abcdef1234567890")
             self.assertEqual(acks[0]["live_cover_sha256"], "origcov222")
             self.assertEqual(acks[0]["published_at"], "2026-12-24T12:00:00+08:00")
@@ -518,7 +518,7 @@ class TestBilibiliSteward(unittest.TestCase):
             self.assertEqual(s["publish_result"]["reason"], "yielded_to_swap_cover")
             self.assertEqual(rep_mock.call_count, 1)
             self.assertEqual(acks[0]["action_kind"], "swap_cover")
-            self.assertEqual(acks[0]["idempotency_key"], "bili-swap-cover:demo:bili:cov_sched:BV1COVSCHED2:newcov123456")
+            self.assertEqual(acks[0]["idempotency_key"], "bili-swap-cover:demo:bili:cov_sched:BV1COVSCHED2:newcov1234567890")
             self.assertEqual(acks[0]["live_video_sha256"], "origvid222")
             self.assertEqual(acks[0]["live_cover_sha256"], "newcov1234567890")
             self.assertEqual(acks[0]["published_at"], "2026-12-25T10:00:00+08:00")
@@ -578,6 +578,126 @@ class TestBilibiliSteward(unittest.TestCase):
 
                 args = build_parser().parse_args(["status"])
                 self.assertEqual(args.biliup_bin, "/usr/local/bin/biliup")
+
+    def test_invariants_outbox_future_rate_guard_idempotency_and_manifest(self) -> None:
+        import concurrent.futures as cf
+        import hashlib
+        from bilibili_steward.outbox import StewardOutbox
+        from bilibili_steward.providers import MatrixHttpTaskProvider
+        from bilibili_steward.scheduler import check_rate_guard
+
+        # INV-S10-01 + INV-S05-14: transient 400 episode_not_found remains pending and retries to delivered;
+        # terminal delivered row cannot be regressed by late 4xx/5xx; concurrent flush sends once.
+        class _SeqHub:
+            configured = True
+
+            def __init__(self, responses):
+                self._responses = list(responses)
+                self.calls = 0
+
+            def post_json(self, _route, _payload):
+                self.calls += 1
+                idx = min(self.calls - 1, len(self._responses) - 1)
+                return self._responses[idx]
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "outbox.sqlite"
+            hub = _SeqHub([
+                (400, {"ok": False, "error": "BAD_REQUEST:episode_not_found:demo:s:1"}),
+                (200, {"ok": True}),
+                (409, {"ok": False, "error": "CONFLICT:late_conflict"}),
+            ])
+            ob = StewardOutbox(db, hub)  # type: ignore[arg-type]
+            ob.enqueue(idempotency_key="k1", route="/v1/live-bindings/ack", payload={"episode_key": "demo:s:1"})
+            s1 = ob.flush_pending(ignore_retry_schedule=True)
+            self.assertEqual((s1["retried"], s1["failed_permanent"], ob.pending_count()), (1, 0, 1))
+            s2 = ob.flush_pending(ignore_retry_schedule=True)
+            self.assertEqual((s2["delivered"], ob.pending_count()), (1, 0))
+            ob.close()
+
+            # Concurrent flush via two StewardOutbox handles serialized by flock -> single POST
+            db2 = Path(td) / "outbox_conc.sqlite"
+            hub2 = _SeqHub([(200, {"ok": True})])
+            ob_seed = StewardOutbox(db2, hub2)  # type: ignore[arg-type]
+            ob_seed.enqueue(idempotency_key="kc", route="/v1/live-bindings/ack", payload={"episode_key": "demo:s:c"})
+            ob_seed.close()
+
+            def _worker_flush() -> dict[str, int]:
+                ob_w = StewardOutbox(db2, hub2)  # type: ignore[arg-type]
+                try:
+                    return ob_w.flush_pending(ignore_retry_schedule=True)
+                finally:
+                    ob_w.close()
+
+            with cf.ThreadPoolExecutor(max_workers=2) as pool:
+                futs = [pool.submit(_worker_flush), pool.submit(_worker_flush)]
+                res = [f.result() for f in futs]
+            self.assertEqual(hub2.calls, 1)
+            self.assertEqual(sum(r["delivered"] for r in res), 1)
+
+        # INV-S05-15: future published_at does not block when rolling_count == 0
+        now = dt.datetime(2027, 1, 1, 12, 0, tzinfo=CST)
+        ok, reason, meta = check_rate_guard(
+            [{"live_state": "published", "published_at": (now + dt.timedelta(minutes=5)).isoformat(timespec="seconds")}],
+            now_dt=now,
+        )
+        self.assertTrue(ok, reason)
+        self.assertEqual(meta["rolling_24h_submissions"], 0)
+        self.assertEqual(meta["ignored_future_submissions"], 1)
+
+        # INV-S10-03 + INV-S10-04: deterministic 24-hex fallback key, immutable manifest SHA check, tmpdir cleanup
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scratch = root / "scratch"
+            scratch.mkdir()
+            ob = StewardOutbox(root / "o.sqlite", _SeqHub([(200, {"ok": True})]))  # type: ignore[arg-type]
+            manifest_bytes = json.dumps({"files": {"v.mp4": {"sha256": "a" * 64}, "cover.jpg": {"sha256": "b" * 64}}}).encode("utf-8")
+            good_sha = hashlib.sha256(manifest_bytes).hexdigest()
+
+            class _FakeHub:
+                configured = True
+
+                def post_json(self, _r, _p):
+                    return 200, {"ok": True}
+
+                def fetch_artifact_json(self, _uri):
+                    return 200, json.loads(manifest_bytes.decode("utf-8"))
+
+                def download_artifact_to_file(self, rel_uri, dst_path, *, expected_sha256=None):
+                    if rel_uri.endswith("rev_001.json"):
+                        dst_path.write_bytes(manifest_bytes)
+                        actual = hashlib.sha256(manifest_bytes).hexdigest()
+                        if expected_sha256 and actual != expected_sha256:
+                            return {"ok": False, "error": "sha256_mismatch"}
+                        return {"ok": True, "sha256": actual}
+                    if rel_uri.endswith("v.mp4"):
+                        dst_path.write_bytes(b"vid")
+                        return {"ok": True, "sha256": "a" * 64}
+                    return {"ok": False, "error": "cover_404"}
+
+            prov = MatrixHttpTaskProvider(hub_client=_FakeHub(), outbox=ob, account_id="demo")  # type: ignore[arg-type]
+            r1 = prov.record_publish_ack({"episode_key": "demo:s:1", "account_id": "demo", "note_id": "BV1X", "action_kind": "publish_new"})
+            r2 = prov.record_publish_ack({"episode_key": "demo:s:1", "account_id": "demo", "note_id": "BV1X", "action_kind": "publish_new"})
+            self.assertEqual(r1["idempotency_key"], r2["idempotency_key"])
+            self.assertTrue(r1["idempotency_key"].startswith("puback:demo:publish_new:"))
+            self.assertEqual(len(r1["idempotency_key"].rsplit(":", 1)[1]), 24)
+
+            bad_man = prov.fetch_manifest({
+                "source_rel_dir": "accounts/demo/w1",
+                "manifest_uri": "accounts/demo/w1/revs/rev_001.json",
+                "bundle_manifest_sha256": "0" * 64,
+            })
+            self.assertIsNone(bad_man)
+            ok_man = prov.fetch_manifest({
+                "source_rel_dir": "accounts/demo/w1",
+                "manifest_uri": "accounts/demo/w1/revs/rev_001.json",
+                "bundle_manifest_sha256": good_sha,
+            })
+            self.assertIsNotNone(ok_man)
+            mat = prov.materialize_media({"source_rel_dir": "accounts/demo/w1"}, ok_man, scratch)
+            self.assertFalse(mat["ok"])
+            self.assertEqual(list(scratch.glob("bili-stage-*")), [])
+            ob.close()
 
 
 if __name__ == "__main__":
