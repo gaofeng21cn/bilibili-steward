@@ -5,6 +5,8 @@ import datetime as dt
 import json
 import os
 import shutil
+import signal
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -314,10 +316,18 @@ class MultiAccountBilibiliSupervisor:
                 rows.append({"account_id": aid, "mode": "active", "enabled": True, "ok": False, "error": str(exc)[:240]})
         return self._envelope(rows)
 
-    def run_once_all(self, *, dry_run: bool = False) -> dict[str, Any]:
+    def run_once_all(
+        self,
+        *,
+        dry_run: bool = False,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
         rows = [self._standby_entry(a) for a in self.standby_accounts]
         for acct, d in self._workers:
             aid = acct["account_id"]
+            if should_stop is not None and should_stop():
+                rows.append({"account_id": aid, "mode": "active", "enabled": True, "action": "skipped", "reason": "draining_sigterm"})
+                continue
             try:
                 summary = d.run_once(dry_run=dry_run)
                 rows.append({"account_id": aid, "mode": "active", "enabled": True, **summary})
@@ -346,20 +356,55 @@ class MultiAccountBilibiliSupervisor:
                 rows.append({"account_id": aid, "mode": "active", "enabled": True, "ok": False, "error": str(exc)[:240]})
         return self._envelope(rows)
 
-    def serve_forever(self, *, poll_interval_sec: float = 60.0) -> int:
-        while True:
+    def flush_all_outboxes(self) -> int:
+        flushed = 0
+        for _acct, d in self._workers:
             try:
-                snap = self.run_once_all(dry_run=False)
-                snap["ts"] = dt.datetime.now(CST).isoformat(timespec="seconds")
-                print(json.dumps(snap, ensure_ascii=False), flush=True)
-            except KeyboardInterrupt:
-                return 0
-            except Exception as exc:
-                print(
-                    json.dumps(
-                        {"ts": dt.datetime.now(CST).isoformat(timespec="seconds"), "ok": False, "error": str(exc)[:400]},
-                        ensure_ascii=False,
-                    ),
-                    flush=True,
-                )
-            time.sleep(max(10.0, float(poll_interval_sec)))
+                d.provider.flush_outbox()
+                flushed += 1
+            except Exception:
+                pass
+        return flushed
+
+    def serve_forever(
+        self,
+        *,
+        poll_interval_sec: float = 60.0,
+        stop_event: threading.Event | None = None,
+    ) -> int:
+        ev = stop_event or threading.Event()
+        installed_signals: dict[int, Any] = {}
+        if stop_event is None and threading.current_thread() is threading.main_thread():
+            def _on_sig(_signum: int, _frame: Any) -> None:
+                ev.set()
+
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                installed_signals[sig] = signal.getsignal(sig)
+                signal.signal(sig, _on_sig)
+        try:
+            while not ev.is_set():
+                try:
+                    snap = self.run_once_all(dry_run=False, should_stop=ev.is_set)
+                    snap["ts"] = dt.datetime.now(CST).isoformat(timespec="seconds")
+                    print(json.dumps(snap, ensure_ascii=False), flush=True)
+                except KeyboardInterrupt:
+                    ev.set()
+                    break
+                except Exception as exc:
+                    print(
+                        json.dumps(
+                            {"ts": dt.datetime.now(CST).isoformat(timespec="seconds"), "ok": False, "error": str(exc)[:400]},
+                            ensure_ascii=False,
+                        ),
+                        flush=True,
+                    )
+                if ev.wait(max(10.0, float(poll_interval_sec))):
+                    break
+            return 0
+        finally:
+            self.flush_all_outboxes()
+            for sig, prev in installed_signals.items():
+                try:
+                    signal.signal(sig, prev)
+                except Exception:
+                    pass

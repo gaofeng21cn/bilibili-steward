@@ -5,13 +5,18 @@ MODE="${BILI_NODE_MODE:-daemon}"
 ACCOUNTS="${BILI_ACCOUNTS:-auto}"
 ACCOUNTS_ROOT="${BILI_ACCOUNTS_ROOT:-/etc/opl/accounts}"
 STATE_DIR="${BILI_OPS_STATE_DIR:-/var/lib/bilibili-steward}"
+STAGE_DIR="${BILI_OPS_STAGE_DIR:-/tmp/bili-stage}"
 BILIUP_BIN="${BILI_OPS_BILIUP_BIN:-/usr/local/bin/biliup}"
 WORKER_NODE="${BILI_WORKER_NODE:-pub-bili-docker}"
 ALLOWED_HOURS="${BILI_ALLOWED_HOURS_CST:-9-22}"
 MIN_INTERVAL="${BILI_MIN_INTERVAL_MIN:-25}"
 POLL_INTERVAL="${BILI_POLL_INTERVAL_SEC:-60}"
 
-mkdir -p "${STATE_DIR}" "${BILI_OPS_COOKIES_DIR:-${STATE_DIR}/cookies}" /tmp/bili-stage
+export LANG="${LANG:-C.UTF-8}"
+export LC_ALL="${LC_ALL:-C.UTF-8}"
+export BILI_OPS_STAGE_DIR="${STAGE_DIR}"
+
+mkdir -p "${STATE_DIR}" "${BILI_OPS_COOKIES_DIR:-${STATE_DIR}/cookies}" "${STAGE_DIR}"
 
 COMMON_ARGS=(
   --provider matrix-http
@@ -26,7 +31,7 @@ COMMON_ARGS=(
 
 case "${MODE}" in
   daemon)
-    echo "[bili-node] starting bili-ops daemon (accounts=${ACCOUNTS}, worker=${WORKER_NODE})" >&2
+    echo "[bili-node] starting bili-ops daemon (accounts=${ACCOUNTS}, worker=${WORKER_NODE}, stage=${STAGE_DIR})" >&2
     exec bili-ops daemon "${COMMON_ARGS[@]}" --poll-interval-sec "${POLL_INTERVAL}" "$@"
     ;;
   dry-run)

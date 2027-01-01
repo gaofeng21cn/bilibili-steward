@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bilibili-steward"
-version = "0.1.0"
+version = "0.1.1"
 description = "Local-first Bilibili longform publishing queue, CLI, and Matrix HTTP steward (bili-ops) for One Person Lab."
 readme = "README.md"
 license = { text = "MIT" }

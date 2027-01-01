@@ -446,6 +446,52 @@ class TestMultiAccountSupervisor(unittest.TestCase):
             self.assertEqual(payload["standby_count"], 1)
             self.assertEqual(payload["accounts"][0]["mode"], "standby")
 
+    def test_tmpfs_stage_dir_override_and_sigterm_graceful_drain(self) -> None:
+        import os
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "accounts"
+            state = Path(td) / "state"
+            tmpfs_stage = Path(td) / "bili-stage-tmpfs"
+            self._seed_accounts(root)
+            accts = discover_bilibili_accounts(root)
+
+            stop_ev = threading.Event()
+            flush_counts: dict[str, int] = {"acct-a": 0, "acct-b": 0}
+            list_calls: list[str] = []
+
+            class _DrainProvider(_FakeProvider):
+                def list_bindings(self):
+                    list_calls.append(self.account_id)
+                    if self.account_id == "acct-a":
+                        stop_ev.set()
+                    return []
+
+                def flush_outbox(self):
+                    flush_counts[self.account_id] = flush_counts.get(self.account_id, 0) + 1
+                    return {"delivered": 0}
+
+            with patch.dict(os.environ, {"BILI_OPS_STAGE_DIR": str(tmpfs_stage)}):
+                sup = MultiAccountBilibiliSupervisor(
+                    accounts=accts,
+                    state_dir=state,
+                    provider_factory=lambda a, _s: (_DrainProvider(a["account_id"]), None),
+                    runner_factory=lambda _a: _FakeRunner(),
+                )
+                try:
+                    for acct, daemon in sup._workers:
+                        self.assertEqual(daemon.scratch_dir, tmpfs_stage / acct["account_id"])
+                        self.assertTrue(daemon.scratch_dir.is_dir())
+                    with patch("builtins.print"):
+                        rc = sup.serve_forever(poll_interval_sec=60.0, stop_event=stop_ev)
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(list_calls, ["acct-a"])
+                    self.assertGreaterEqual(flush_counts["acct-a"], 2)
+                    self.assertEqual(flush_counts["acct-b"], 1)
+                finally:
+                    sup.close()
+
 
 if __name__ == "__main__":
     unittest.main()
