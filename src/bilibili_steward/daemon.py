@@ -5,6 +5,7 @@ import datetime as dt
 import json
 import os
 import shutil
+import signal
 import threading
 import time
 from pathlib import Path
@@ -80,13 +81,21 @@ class BilibiliStewardDaemon:
         submit: str = "",
         pillar_order: tuple[str, ...] | None = None,
         pillar_hints: dict[str, tuple[str, ...]] | None = None,
+        scratch_dir: Path | None = None,
     ) -> None:
         self.provider = provider
         self.runner = runner
         self.account_id = account_id
         self.worker_node = worker_node
         self.state_dir = state_dir
-        self.scratch_dir = state_dir / "stage"
+        stage_env = str(os.environ.get("BILI_OPS_STAGE_DIR") or "").strip()
+        if scratch_dir is not None:
+            self.scratch_dir = Path(scratch_dir).expanduser()
+        elif stage_env:
+            safe_acct = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in str(account_id or "default")) or "default"
+            self.scratch_dir = Path(stage_env).expanduser() / safe_acct
+        else:
+            self.scratch_dir = state_dir / "stage"
         self.metrics_path = state_dir / "metrics_snapshot.json"
         self.allowed_hours = parse_allowed_hours(allowed_hours_spec)
         self.slot_hour = int(slot_hour)
@@ -699,19 +708,47 @@ class BilibiliStewardDaemon:
             if stage_dir is not None and stage_dir.exists():
                 shutil.rmtree(stage_dir, ignore_errors=True)
 
-    def serve_forever(self, *, poll_interval_sec: float = 60.0) -> int:
-        while True:
+    def serve_forever(
+        self,
+        *,
+        poll_interval_sec: float = 60.0,
+        stop_event: threading.Event | None = None,
+    ) -> int:
+        ev = stop_event or threading.Event()
+        installed_signals: dict[int, Any] = {}
+        if stop_event is None and threading.current_thread() is threading.main_thread():
+            def _on_sig(_signum: int, _frame: Any) -> None:
+                ev.set()
+
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                installed_signals[sig] = signal.getsignal(sig)
+                signal.signal(sig, _on_sig)
+        try:
+            while not ev.is_set():
+                try:
+                    summary = self.run_once(dry_run=False)
+                    print(json.dumps(summary, ensure_ascii=False), flush=True)
+                except KeyboardInterrupt:
+                    ev.set()
+                    break
+                except Exception as exc:
+                    print(
+                        json.dumps(
+                            {"ts": _now_cst().isoformat(timespec="seconds"), "ok": False, "error": str(exc)[:400]},
+                            ensure_ascii=False,
+                        ),
+                        flush=True,
+                    )
+                if ev.wait(max(10.0, float(poll_interval_sec))):
+                    break
+            return 0
+        finally:
             try:
-                summary = self.run_once(dry_run=False)
-                print(json.dumps(summary, ensure_ascii=False), flush=True)
-            except KeyboardInterrupt:
-                return 0
-            except Exception as exc:
-                print(
-                    json.dumps(
-                        {"ts": _now_cst().isoformat(timespec="seconds"), "ok": False, "error": str(exc)[:400]},
-                        ensure_ascii=False,
-                    ),
-                    flush=True,
-                )
-            time.sleep(max(10.0, float(poll_interval_sec)))
+                self.provider.flush_outbox()
+            except Exception:
+                pass
+            for sig, prev in installed_signals.items():
+                try:
+                    signal.signal(sig, prev)
+                except Exception:
+                    pass

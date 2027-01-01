@@ -6,6 +6,8 @@ ARG BILIUP_SHA256_AMD64=5cad797ee91593753c80c2357834defe60840bc42fb12ccbda74444e
 ARG BILIUP_SHA256_ARM64=c4ecc70b138d47ac03838d25b8f8e0d32a64c203b088d463aab7c61cebcc2559
 
 ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
     TZ=Asia/Shanghai \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
@@ -50,6 +52,7 @@ RUN pip install --no-cache-dir --no-deps . \
   && mkdir -p /var/lib/bilibili-steward/cookies /var/lib/bilibili-steward/accounts /etc/opl/accounts /tmp/bili-stage
 
 ENV BILI_OPS_STATE_DIR=/var/lib/bilibili-steward \
+    BILI_OPS_STAGE_DIR=/tmp/bili-stage \
     BILI_OPS_COOKIES_DIR=/var/lib/bilibili-steward/cookies \
     BILI_OPS_BILIUP_BIN=/usr/local/bin/biliup \
     BILI_ACCOUNTS=auto \
