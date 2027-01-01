@@ -555,6 +555,30 @@ class TestBilibiliSteward(unittest.TestCase):
             self.assertEqual(s2["publish_result"]["reason"], "yielded_to_swap_video")
             self.assertEqual(cov_mock.call_count, 0)
 
+    def test_container_cookie_dir_resolution_and_biliup_env(self) -> None:
+        from bilibili_steward.cli import build_parser
+        from bilibili_steward.multi_account import resolve_account_cookie_path
+
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            p1 = cdir / "dr-mie.json"
+            p1.write_text("{}", encoding="utf-8")
+            p2 = cdir / "bilibili_cookies_traveling_anthropologist.json"
+            p2.write_text("{}", encoding="utf-8")
+            p3 = cdir / "custom_legacy.json"
+            p3.write_text("{}", encoding="utf-8")
+
+            import os
+
+            with mock.patch.dict(os.environ, {"BILI_OPS_COOKIES_DIR": str(cdir), "BILI_OPS_BILIUP_BIN": "/usr/local/bin/biliup"}, clear=False):
+                self.assertEqual(resolve_account_cookie_path("dr-mie", "~/.config/opl/ignored.json"), p1)
+                self.assertEqual(resolve_account_cookie_path("traveling-anthropologist", "~/.local/share/x.json"), p2)
+                self.assertEqual(resolve_account_cookie_path("other-acct", "/some/dir/custom_legacy.json"), p3)
+                self.assertEqual(resolve_account_cookie_path("missing-acct", ""), cdir / "missing-acct.json")
+
+                args = build_parser().parse_args(["status"])
+                self.assertEqual(args.biliup_bin, "/usr/local/bin/biliup")
+
 
 if __name__ == "__main__":
     unittest.main()

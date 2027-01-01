@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -65,7 +66,12 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--hub-token", default="")
     p.add_argument("--queue", default="")
     p.add_argument("--state-dir", default="")
-    p.add_argument("--biliup-bin", default=str(Path.home() / ".local/bin/biliup"))
+    default_biliup_bin = (
+        str(os.environ.get("BILI_OPS_BILIUP_BIN") or "").strip()
+        or shutil.which("biliup")
+        or str(Path.home() / ".local/bin/biliup")
+    )
+    p.add_argument("--biliup-bin", default=default_biliup_bin)
     p.add_argument("--cookie-file", default=str(Path.home() / ".local/share/bilibili-steward/cookies.json"))
     p.add_argument("--worker-node", default="pub-bili")
     p.add_argument("--allowed-hours-cst", default="9-22")

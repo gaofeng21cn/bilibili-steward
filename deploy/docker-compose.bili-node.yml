@@ -1,0 +1,35 @@
+services:
+  bilibili-steward-node:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: bilibili-steward-node
+    restart: unless-stopped
+    mem_limit: "${BILI_MEM_LIMIT:-512m}"
+    logging:
+      driver: json-file
+      options:
+        max-size: "16m"
+        max-file: "3"
+    environment:
+      TZ: "${TZ:-Asia/Shanghai}"
+      BILI_NODE_MODE: "${BILI_NODE_MODE:-daemon}"
+      BILI_ACCOUNTS: "${BILI_ACCOUNTS:-auto}"
+      BILI_ACCOUNTS_ROOT: /etc/opl/accounts
+      BILI_OPS_STATE_DIR: /var/lib/bilibili-steward
+      BILI_OPS_COOKIES_DIR: /var/lib/bilibili-steward/cookies
+      BILI_OPS_BILIUP_BIN: /usr/local/bin/biliup
+      BILI_WORKER_NODE: "${BILI_WORKER_NODE:-pub-bili-docker}"
+      BILI_ALLOWED_HOURS_CST: "${BILI_ALLOWED_HOURS_CST:-9-22}"
+      BILI_MIN_INTERVAL_MIN: "${BILI_MIN_INTERVAL_MIN:-25}"
+      BILI_POLL_INTERVAL_SEC: "${BILI_POLL_INTERVAL_SEC:-60}"
+      OPL_STATE_API_URL: "${OPL_STATE_API_URL:-}"
+      OPL_STATE_BEARER_TOKEN: "${OPL_STATE_BEARER_TOKEN:-}"
+    tmpfs:
+      - /tmp/bili-stage:rw,size=4g
+    volumes:
+      - "${BILI_STATE_DIR:-bilibili-steward-state}:/var/lib/bilibili-steward"
+      - "${BILI_ACCOUNTS_DIR:-./accounts}:/etc/opl/accounts:ro"
+
+volumes:
+  bilibili-steward-state:
