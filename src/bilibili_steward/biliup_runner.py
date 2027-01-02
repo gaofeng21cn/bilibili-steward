@@ -1,13 +1,7 @@
 """Headless wrapper around `biliup-cli` with idempotent comment pinning & risk-code detection."""
 from __future__ import annotations
 
-import json
-import re
-import subprocess
-import tempfile
-import time
-import urllib.error
-import urllib.request
+import json, re, subprocess, tempfile, time, urllib.error, urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -15,580 +9,274 @@ _BVID_RE = re.compile(r"\b(BV[0-9A-Za-z]{10})\b")
 _RPID_RE = re.compile(r'"rpid"\s*:\s*"?(\d{6,})"?')
 _RISK_CODE_RE = re.compile(r"(?:code['\"]?\s*[:=]\s*|\b)(-101|-352|412|21566|137022)\b")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
-
-RISK_THROTTLE_CODES = {"21566", "137022", "412", "-352"}
-AUTH_ERROR_CODES = {"-101"}
-
+_COVER_URL_RE = re.compile(r"((?:https?:)?//[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+\.(?:jpe?g|png|webp)(?:\?[^\s\"']*)?)", re.I)
+_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+RISK_THROTTLE_CODES, AUTH_ERROR_CODES = {"21566", "137022", "412", "-352"}, {"-101"}
 
 def strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", str(text or ""))
 
-
 def parse_json_lenient(raw_stdout: str) -> dict[str, Any]:
-    text = strip_ansi(raw_stdout).strip()
-    if not text:
+    if not (text := strip_ansi(raw_stdout).strip()):
         return {}
     try:
-        obj = json.loads(text)
-        return obj if isinstance(obj, dict) else {"data": obj}
+        return obj if isinstance(obj := json.loads(text), dict) else {"data": obj}
     except ValueError:
         pass
     for line in reversed(text.splitlines()):
-        s = line.strip()
-        if s.startswith("{") and s.endswith("}"):
+        if (s := line.strip()).startswith("{") and s.endswith("}"):
             try:
-                obj = json.loads(s)
-                if isinstance(obj, dict):
+                if isinstance(obj := json.loads(s), dict):
                     return obj
             except ValueError:
                 continue
     return {}
 
+def _dig(doc: Any, paths: tuple[tuple[str, ...], ...]) -> Any:
+    for path in (paths if isinstance(doc, dict) else ()):
+        cur: Any = doc
+        for k in path:
+            cur = cur.get(k) if isinstance(cur, dict) else None
+        if cur not in (None, ""):
+            return cur
+    return None
+
+def _safe_int(val: Any) -> int | None:
+    try:
+        return int(val) if val not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+def _proc_ok(proc: subprocess.CompletedProcess[str], doc: dict[str, Any] | None) -> bool:
+    return proc.returncode == 0 and (doc is None or doc.get("success") is not False)
 
 def extract_bvid(resp_doc: Any, raw_stdout: str = "") -> str:
-    if isinstance(resp_doc, dict):
-        for path in (("bvid",), ("data", "bvid"), ("data", "data", "bvid")):
-            cur: Any = resp_doc
-            for k in path:
-                cur = cur.get(k) if isinstance(cur, dict) else None
-            if isinstance(cur, str) and _BVID_RE.fullmatch(cur.strip()):
-                return cur.strip()
-    m = _BVID_RE.search(strip_ansi(raw_stdout))
-    return m.group(1) if m else ""
-
+    val = _dig(resp_doc, (("bvid",), ("data", "bvid"), ("data", "data", "bvid")))
+    if isinstance(val, str) and _BVID_RE.fullmatch(val.strip()):
+        return val.strip()
+    return m.group(1) if (m := _BVID_RE.search(strip_ansi(raw_stdout))) else ""
 
 def extract_rpid(resp_doc: Any, raw_stdout: str = "") -> str:
-    if isinstance(resp_doc, dict):
-        for path in (("rpid",), ("data", "rpid"), ("data", "reply", "rpid"), ("data", "rpid_str")):
-            cur: Any = resp_doc
-            for k in path:
-                cur = cur.get(k) if isinstance(cur, dict) else None
-            if cur not in (None, ""):
-                s = str(cur).strip()
-                if s.isdigit():
-                    return s
-    m = _RPID_RE.search(strip_ansi(raw_stdout))
-    return m.group(1) if m else ""
-
+    val = _dig(resp_doc, (("rpid",), ("data", "rpid"), ("data", "reply", "rpid"), ("data", "rpid_str")))
+    if val is not None and (s := str(val).strip()).isdigit():
+        return s
+    return m.group(1) if (m := _RPID_RE.search(strip_ansi(raw_stdout))) else ""
 
 def classify_error_code(text: str) -> str | None:
     clean = strip_ansi(text)
-    if "投稿过于频繁" in clean:
-        return "21566"
-    m = _RISK_CODE_RE.search(clean)
-    return m.group(1) if m else None
+    return "21566" if "投稿过于频繁" in clean else (m.group(1) if (m := _RISK_CODE_RE.search(clean)) else None)
 
+def _err(error_code: str, error: str, *, rc: int | None = None, is_rate_limit: bool | None = None, is_auth_error: bool | None = None) -> dict[str, Any]:
+    return {"ok": False, "error_code": error_code, "is_rate_limit": (error_code in RISK_THROTTLE_CODES) if is_rate_limit is None else bool(is_rate_limit), "is_auth_error": (error_code in AUTH_ERROR_CODES) if is_auth_error is None else bool(is_auth_error), "error": error, **({"rc": rc} if rc is not None else {})}
+
+def _err_from_api_code(code_raw: Any, msg: str, prefix: str) -> dict[str, Any]:
+    rc_s = str(code_raw)
+    return _err((rc_s if rc_s in RISK_THROTTLE_CODES | AUTH_ERROR_CODES else classify_error_code(msg)) or rc_s, f"{prefix}_code_{rc_s}:{msg[:200]}")
 
 def _load_cookie_header_and_csrf(cookie_file: Path) -> tuple[str, str]:
     """Load Bilibili Cookie header & `bili_jct` CSRF token without logging secret values."""
     doc = json.loads(cookie_file.read_text(encoding="utf-8"))
-    pairs: dict[str, str] = {}
-    cookies_list = ((doc.get("cookie_info") or {}).get("cookies") or []) if isinstance(doc, dict) else []
-    for c in cookies_list:
-        if isinstance(c, dict) and c.get("name") and c.get("value") is not None:
-            pairs[str(c["name"])] = str(c["value"])
-    csrf = pairs.get("bili_jct", "")
-    if not csrf or not pairs.get("SESSDATA"):
+    cookies = ((doc.get("cookie_info") or {}).get("cookies") or []) if isinstance(doc, dict) else []
+    pairs = {str(c["name"]): str(c["value"]) for c in cookies if isinstance(c, dict) and c.get("name") and c.get("value") is not None}
+    if not (csrf := pairs.get("bili_jct", "")) or not pairs.get("SESSDATA"):
         raise RuntimeError(f"incomplete_cookie_file:{cookie_file.name}")
-    header = "; ".join(f"{k}={v}" for k, v in pairs.items())
-    return header, csrf
+    return "; ".join(f"{k}={v}" for k, v in pairs.items()), csrf
 
+def _bili_http_json(url: str, cookie_header: str, *, body: dict[str, Any] | None = None, timeout: int = 30) -> dict[str, Any]:
+    hdrs = {"Cookie": cookie_header, "Referer": "https://member.bilibili.com/", "User-Agent": _UA}
+    data = None
+    if body is not None:
+        hdrs.update({"Content-Type": "application/json; charset=utf-8", "Origin": "https://member.bilibili.com"})
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=hdrs, method="POST" if data else "GET"), timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
 
 def _extract_cover_url(resp_doc: Any, raw_stdout: str = "") -> str:
     if isinstance(resp_doc, dict):
         data = resp_doc.get("data")
-        for cand in (
-            resp_doc.get("url"),
-            resp_doc.get("cover_url"),
-            data.get("url") if isinstance(data, dict) else None,
-            data.get("cover_url") if isinstance(data, dict) else None,
-            data if isinstance(data, str) else None,
-        ):
-            s = str(cand or "").strip()
-            if s.startswith(("http://", "https://", "//")):
-                return s
-    m = re.search(
-        r"((?:https?:)?//[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+\.(?:jpe?g|png|webp)(?:\?[^\s\"']*)?)",
-        str(raw_stdout or ""),
-        re.IGNORECASE,
-    )
-    return m.group(1) if m else ""
-
+        cands = (resp_doc.get("url"), resp_doc.get("cover_url"), data.get("url") if isinstance(data, dict) else None, data.get("cover_url") if isinstance(data, dict) else None, data if isinstance(data, str) else None)
+        if hit := next((s for c in cands if (s := str(c or "").strip()).startswith(("http://", "https://", "//"))), ""):
+            return hit
+    return m.group(1) if (m := _COVER_URL_RE.search(str(raw_stdout or ""))) else ""
 
 def _extract_uploaded_videos(up_doc: Any) -> list[dict[str, Any]]:
     if isinstance(up_doc, list):
         return [x for x in up_doc if isinstance(x, dict)]
     if not isinstance(up_doc, dict):
         return []
-    for cand in (
-        up_doc.get("videos"),
-        (up_doc.get("data") or {}).get("videos") if isinstance(up_doc.get("data"), dict) else None,
-    ):
+    data = up_doc.get("data")
+    for cand in (up_doc.get("videos"), data.get("videos") if isinstance(data, dict) else None):
         if isinstance(cand, list):
             return [x for x in cand if isinstance(x, dict)]
-    if isinstance(up_doc.get("data"), dict) and up_doc["data"].get("filename"):
-        return [up_doc["data"]]
-    if up_doc.get("filename"):
-        return [up_doc]
-    return []
-
+    return [data] if isinstance(data, dict) and data.get("filename") else ([up_doc] if up_doc.get("filename") else [])
 
 class BiliupRunner:
     """Thin subprocess adapter over `biliup-cli`."""
 
-    def __init__(
-        self,
-        *,
-        biliup_bin: str | Path = "biliup",
-        cookie_file: str | Path = "~/cookies.json",
-        pin_initial_delay_sec: float = 2.0,
-        pin_retry_delay_sec: float = 2.5,
-        pin_max_attempts: int = 3,
-    ) -> None:
-        self.biliup_bin = str(biliup_bin)
-        self.cookie_file = str(Path(cookie_file).expanduser())
-        self.pin_initial_delay_sec = float(pin_initial_delay_sec)
-        self.pin_retry_delay_sec = float(pin_retry_delay_sec)
-        self.pin_max_attempts = int(pin_max_attempts)
-
-    def _base_cmd(self) -> list[str]:
-        return [self.biliup_bin, "--user-cookie", self.cookie_file]
+    def __init__(self, *, biliup_bin: str | Path = "biliup", cookie_file: str | Path = "~/cookies.json", pin_initial_delay_sec: float = 2.0, pin_retry_delay_sec: float = 2.5, pin_max_attempts: int = 3) -> None:
+        self.biliup_bin, self.cookie_file = str(biliup_bin), str(Path(cookie_file).expanduser())
+        self.pin_initial_delay_sec, self.pin_retry_delay_sec, self.pin_max_attempts = float(pin_initial_delay_sec), float(pin_retry_delay_sec), int(pin_max_attempts)
 
     def _run(self, args: list[str], *, timeout: int = 60) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [*self._base_cmd(), *args],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        return subprocess.run([self.biliup_bin, "--user-cookie", self.cookie_file, *args], capture_output=True, text=True, timeout=timeout, check=False)
+
+    def _check_proc(self, proc: subprocess.CompletedProcess[str], doc: dict[str, Any] | None, fallback: str) -> dict[str, Any] | None:
+        if _proc_ok(proc, doc):
+            return None
+        code = classify_error_code(f"{proc.stdout}\n{proc.stderr}")
+        return _err(code or fallback, strip_ansi(proc.stderr or proc.stdout)[-400:], rc=proc.returncode, is_rate_limit=code in RISK_THROTTLE_CODES, is_auth_error=code in AUTH_ERROR_CODES)
+
+    def _find_archive(self, *, bvid: str = "", title: str = "") -> dict[str, Any] | None:
+        for pubing in (True, False):
+            for row in (((self.list_videos(is_pubing=pubing).get("doc") or {}).get("data") or {}).get("archives") or []):
+                if isinstance(row, dict) and ((bvid and str(row.get("bvid") or "").strip() == bvid) or (title and str(row.get("title") or "").strip() == title)):
+                    return row
+        return None
 
     def list_videos(self, *, is_pubing: bool = False) -> dict[str, Any]:
-        flags = ["video", "list"]
-        if is_pubing:
-            flags.append("--is-pubing")
-        flags.append("--json")
-        r = self._run(flags, timeout=30)
+        r = self._run(["video", "list", *(["--is-pubing"] if is_pubing else []), "--json"], timeout=30)
         doc = parse_json_lenient(r.stdout)
-        return {"ok": r.returncode == 0 and doc.get("success") is not False, "rc": r.returncode, "doc": doc}
+        return {"ok": _proc_ok(r, doc), "rc": r.returncode, "doc": doc}
 
     def upload_video(
-        self,
-        *,
-        video_path: Path,
-        cover_path: Path,
-        title: str,
-        desc: str,
-        dynamic: str,
-        tags: list[str],
-        tid: int,
-        copyright_flag: int = 1,
-        dtime_ts: int | None = None,
-        line: str = "",
-        submit: str = "",
+        self, *, video_path: Path, cover_path: Path, title: str, desc: str, dynamic: str,
+        tags: list[str], tid: int, copyright_flag: int = 1, dtime_ts: int | None = None, line: str = "", submit: str = "",
     ) -> dict[str, Any]:
         cmd = [
-            "upload",
-            str(video_path),
-            "--copyright", str(int(copyright_flag)),
-            "--tid", str(int(tid)),
-            "--cover", str(cover_path),
-            "--title", str(title),
-            "--desc", str(desc),
-            "--dynamic", str(dynamic),
-            "--tag", ",".join(str(t).strip() for t in tags if str(t).strip()),
-            "--no-reprint", "1",
-            "--yes",
-            "--no-interactive",
-            "--json",
+            "upload", str(video_path), "--copyright", str(int(copyright_flag)), "--tid", str(int(tid)),
+            "--cover", str(cover_path), "--title", str(title), "--desc", str(desc), "--dynamic", str(dynamic),
+            "--tag", ",".join(str(t).strip() for t in tags if str(t).strip()), "--no-reprint", "1", "--yes", "--no-interactive", "--json",
+            *(["--dtime", str(int(dtime_ts))] if dtime_ts is not None else []), *(["--line", str(line)] if line else []), *(["--submit", str(submit)] if submit else []),
         ]
-        if dtime_ts is not None:
-            cmd.extend(["--dtime", str(int(dtime_ts))])
-        if line:
-            cmd.extend(["--line", str(line)])
-        if submit:
-            cmd.extend(["--submit", str(submit)])
-
         proc = self._run(cmd, timeout=900)
         resp = parse_json_lenient(proc.stdout)
-        combined = f"{proc.stdout}\n{proc.stderr}"
-        err_code = classify_error_code(combined)
-        if proc.returncode != 0 or resp.get("success") is False:
-            return {
-                "ok": False,
-                "rc": proc.returncode,
-                "error_code": err_code or "upload_failed",
-                "is_rate_limit": bool(err_code in RISK_THROTTLE_CODES),
-                "is_auth_error": bool(err_code in AUTH_ERROR_CODES),
-                "error": strip_ansi(proc.stderr or proc.stdout)[-400:],
-            }
-
-        bvid = extract_bvid(resp, proc.stdout)
-        aid: int | None = None
-        if not bvid:
-            target_title = str(title).strip()
-            for attempt in range(4):
-                if attempt > 0:
-                    time.sleep(3.0)
-                for pubing in (True, False):
-                    vl = self.list_videos(is_pubing=pubing)
-                    archives = ((vl.get("doc") or {}).get("data") or {}).get("archives") or []
-                    for arch in archives:
-                        if isinstance(arch, dict) and str(arch.get("title") or "").strip() == target_title:
-                            cand_bv = str(arch.get("bvid") or "").strip()
-                            if cand_bv:
-                                bvid = cand_bv
-                                if arch.get("aid") not in (None, ""):
-                                    try:
-                                        aid = int(arch["aid"])
-                                    except (TypeError, ValueError):
-                                        aid = None
-                                break
-                    if bvid:
-                        break
-                if bvid:
-                    break
+        if fail := self._check_proc(proc, resp, "upload_failed"):
+            return fail
+        bvid, aid = extract_bvid(resp, proc.stdout), None
+        for attempt in range(0 if bvid else 4):
+            if attempt:
+                time.sleep(3.0)
+            if (arch := self._find_archive(title=str(title).strip())) and (cand := str(arch.get("bvid") or "").strip()):
+                bvid, aid = cand, _safe_int(arch.get("aid"))
+                break
         return {"ok": True, "bvid": bvid, "aid": aid, "resp": resp}
 
     def resolve_archive_meta(self, bvid: str, *, aid: int | None = None, cover_url: str = "") -> tuple[int, str]:
         """Resolve numeric `aid` and non-empty existing `cover_url` across public and pre-release endpoints."""
-        eff_aid = int(aid or 0)
-        eff_cover = str(cover_url or "").strip()
-
+        eff_aid, eff_cover = int(aid or 0), str(cover_url or "").strip()
+        def _fill(src: dict[str, Any], *cov_keys: str) -> None:
+            nonlocal eff_aid, eff_cover
+            eff_aid = eff_aid if eff_aid > 0 else (_safe_int(src.get("aid")) or 0)
+            eff_cover = eff_cover or next((s for k in cov_keys if (s := str(src.get(k) or "").strip())), "")
         if eff_aid <= 0 or not eff_cover:
-            get_r = self._run(["video", "get", bvid, "--json"], timeout=30)
-            get_doc = parse_json_lenient(get_r.stdout)
-            arch = (get_doc.get("data") or {}) if isinstance(get_doc, dict) else {}
-            if isinstance(arch.get("View"), dict):
-                arch = arch["View"]
-            if eff_aid <= 0 and arch.get("aid"):
-                try:
-                    eff_aid = int(arch["aid"])
-                except (TypeError, ValueError):
-                    pass
-            if not eff_cover:
-                eff_cover = str(arch.get("pic") or arch.get("cover") or "").strip()
-
-        if eff_aid <= 0 or not eff_cover:
-            for pubing in (True, False):
-                vl = self.list_videos(is_pubing=pubing)
-                archives = ((vl.get("doc") or {}).get("data") or {}).get("archives") or []
-                for row_a in archives:
-                    if isinstance(row_a, dict) and str(row_a.get("bvid") or "").strip() == bvid:
-                        if eff_aid <= 0 and row_a.get("aid"):
-                            try:
-                                eff_aid = int(row_a["aid"])
-                            except (TypeError, ValueError):
-                                pass
-                        if not eff_cover and row_a.get("cover"):
-                            eff_cover = str(row_a["cover"]).strip()
-                        break
-                if eff_aid > 0 and eff_cover:
-                    break
-
-        cookie_path = Path(self.cookie_file)
-        if (eff_aid <= 0 or not eff_cover) and cookie_path.is_file():
+            arch = (parse_json_lenient(self._run(["video", "get", bvid, "--json"], timeout=30).stdout).get("data") or {})
+            _fill(arch["View"] if isinstance(arch.get("View"), dict) else arch, "pic", "cover")
+        if (eff_aid <= 0 or not eff_cover) and (row := self._find_archive(bvid=bvid)):
+            _fill(row, "cover")
+        if (eff_aid <= 0 or not eff_cover) and (cookie_path := Path(self.cookie_file)).is_file():
             try:
                 ck_hdr, _ = _load_cookie_header_and_csrf(cookie_path)
-                vreq = urllib.request.Request(
-                    f"https://member.bilibili.com/x/vupre/web/archive/view?bvid={bvid}",
-                    headers={
-                        "Cookie": ck_hdr,
-                        "Referer": "https://member.bilibili.com/",
-                        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-                    },
-                )
-                with urllib.request.urlopen(vreq, timeout=15) as vresp:
-                    vdoc = json.loads(vresp.read().decode("utf-8", "replace"))
-                varch = ((vdoc.get("data") or {}).get("archive") or {}) if isinstance(vdoc, dict) else {}
-                if eff_aid <= 0 and varch.get("aid"):
-                    eff_aid = int(varch["aid"])
-                if not eff_cover and varch.get("cover"):
-                    eff_cover = str(varch["cover"]).strip()
+                _fill((_bili_http_json(f"https://member.bilibili.com/x/vupre/web/archive/view?bvid={bvid}", ck_hdr, timeout=15).get("data") or {}).get("archive") or {}, "cover")
             except Exception:
                 pass
         return eff_aid, eff_cover
 
     def replace_video(
-        self,
-        *,
-        bvid: str,
-        video_path: Path,
-        title: str,
-        desc: str,
-        dynamic: str,
-        tags: list[str],
-        tid: int,
-        copyright_flag: int = 1,
-        dtime_ts: int | None = None,
-        aid: int | None = None,
-        cover_url: str = "",
-        line: str = "",
+        self, *, bvid: str, video_path: Path, title: str, desc: str, dynamic: str,
+        tags: list[str], tid: int, copyright_flag: int = 1, dtime_ts: int | None = None,
+        aid: int | None = None, cover_url: str = "", line: str = "",
     ) -> dict[str, Any]:
         """In-place replace P1 video file via `upload-file` + `/x/vu/web/edit` preserving `bvid` and cover."""
-        eff_bvid = str(bvid or "").strip()
-        if not eff_bvid:
-            return {"ok": False, "error_code": "missing_bvid", "is_rate_limit": False, "is_auth_error": False, "error": "missing_bvid"}
-
+        if not (eff_bvid := str(bvid or "").strip()):
+            return _err("missing_bvid", "missing_bvid")
         eff_aid, eff_cover = self.resolve_archive_meta(eff_bvid, aid=aid, cover_url=cover_url)
         if eff_aid <= 0:
-            return {"ok": False, "error_code": "missing_aid", "is_rate_limit": False, "is_auth_error": False, "error": f"aid_not_found:{eff_bvid}"}
+            return _err("missing_aid", f"aid_not_found:{eff_bvid}")
         if not eff_cover:
-            return {"ok": False, "error_code": "missing_cover_url", "is_rate_limit": False, "is_auth_error": False, "error": f"cover_url_not_found:{eff_bvid}"}
-
+            return _err("missing_cover_url", f"cover_url_not_found:{eff_bvid}")
         try:
-            cookie_header, csrf = _load_cookie_header_and_csrf(Path(self.cookie_file))
+            ck_hdr, csrf = _load_cookie_header_and_csrf(Path(self.cookie_file))
         except Exception as exc:
-            return {"ok": False, "error_code": "-101", "is_rate_limit": False, "is_auth_error": True, "error": str(exc)[:200]}
-
+            return _err("-101", str(exc)[:200], is_rate_limit=False, is_auth_error=True)
         with tempfile.TemporaryDirectory(prefix="bili_swap_") as td:
-            saved_json = Path(td) / "uploaded_videos.json"
-            up_args = [
-                "video", "upload-file", str(video_path),
-                "--output", str(saved_json),
-                "--yes", "--no-interactive", "--json",
-            ]
-            if line:
-                up_args.extend(["--line", str(line)])
-            up_r = self._run(up_args, timeout=900)
-            combined = f"{up_r.stdout}\n{up_r.stderr}"
-            err_code = classify_error_code(combined)
-            if up_r.returncode != 0:
-                return {
-                    "ok": False,
-                    "rc": up_r.returncode,
-                    "error_code": err_code or "upload_file_failed",
-                    "is_rate_limit": bool(err_code in RISK_THROTTLE_CODES),
-                    "is_auth_error": bool(err_code in AUTH_ERROR_CODES),
-                    "error": strip_ansi(up_r.stderr or up_r.stdout)[-400:],
-                }
-            if saved_json.is_file():
-                try:
-                    up_doc: Any = json.loads(saved_json.read_text(encoding="utf-8"))
-                except ValueError:
-                    up_doc = parse_json_lenient(up_r.stdout)
-            else:
+            saved = Path(td) / "uploaded_videos.json"
+            up_r = self._run(["video", "upload-file", str(video_path), "--output", str(saved), "--yes", "--no-interactive", "--json", *(["--line", str(line)] if line else [])], timeout=900)
+            if fail := self._check_proc(up_r, None, "upload_file_failed"):
+                return fail
+            try:
+                up_doc: Any = json.loads(saved.read_text(encoding="utf-8")) if saved.is_file() else parse_json_lenient(up_r.stdout)
+            except ValueError:
                 up_doc = parse_json_lenient(up_r.stdout)
-            videos_list = _extract_uploaded_videos(up_doc)
-            new_filename = str(videos_list[0].get("filename") or "").strip() if videos_list else ""
-            if not new_filename:
-                return {
-                    "ok": False,
-                    "error_code": "upload_filename_missing",
-                    "is_rate_limit": False,
-                    "is_auth_error": False,
-                    "error": "upload_file_response_missing_filename",
-                }
-
-        body: dict[str, Any] = {
-            "aid": eff_aid,
-            "copyright": int(copyright_flag),
-            "source": "",
-            "tid": int(tid),
-            "cover": eff_cover,
-            "title": str(title),
-            "tag": ",".join(str(t).strip() for t in tags if str(t).strip()),
-            "desc_format_id": 0,
-            "desc": str(desc),
-            "dynamic": str(dynamic),
-            "no_reprint": 1,
+            videos = _extract_uploaded_videos(up_doc)
+            if not (new_filename := str(videos[0].get("filename") or "").strip() if videos else ""):
+                return _err("upload_filename_missing", "upload_file_response_missing_filename")
+        body = {
+            "aid": eff_aid, "copyright": int(copyright_flag), "source": "", "tid": int(tid), "cover": eff_cover,
+            "title": str(title), "tag": ",".join(str(t).strip() for t in tags if str(t).strip()),
+            "desc_format_id": 0, "desc": str(desc), "dynamic": str(dynamic), "no_reprint": 1,
             **({"dtime": int(dtime_ts)} if dtime_ts is not None else {}),
             "videos": [{"filename": new_filename, "title": str(title)[:80], "desc": ""}],
         }
-        req = urllib.request.Request(
-            f"https://member.bilibili.com/x/vu/web/edit?csrf={csrf}",
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json; charset=utf-8",
-                "Cookie": cookie_header,
-                "Referer": "https://member.bilibili.com/",
-                "Origin": "https://member.bilibili.com",
-                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-            },
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                edit_resp = json.loads(resp.read().decode("utf-8", "replace"))
+            edit_resp = _bili_http_json(f"https://member.bilibili.com/x/vu/web/edit?csrf={csrf}", ck_hdr, body=body)
         except urllib.error.HTTPError as he:
-            err_body = he.read().decode("utf-8", "replace")[:240]
-            err_code = classify_error_code(f"{he.code} {err_body}")
-            return {
-                "ok": False,
-                "error_code": err_code or f"http_{he.code}",
-                "is_rate_limit": bool(he.code == 412 or err_code in RISK_THROTTLE_CODES),
-                "is_auth_error": bool(err_code in AUTH_ERROR_CODES),
-                "error": f"web_edit_http_{he.code}:{err_body}",
-            }
+            eb = he.read().decode("utf-8", "replace")[:240]
+            code = classify_error_code(f"{he.code} {eb}")
+            return _err(code or f"http_{he.code}", f"web_edit_http_{he.code}:{eb}", is_rate_limit=(he.code == 412 or code in RISK_THROTTLE_CODES))
         except Exception as exc:
-            return {"ok": False, "error_code": "web_edit_error", "is_rate_limit": False, "is_auth_error": False, "error": str(exc)[:240]}
+            return _err("web_edit_error", str(exc)[:240])
+        if str(edit_resp.get("code", -1)) != "0":
+            return _err_from_api_code(edit_resp.get("code", -1), str(edit_resp.get("message") or ""), "web_edit")
+        return {"ok": True, "bvid": eff_bvid, "aid": eff_aid, "filename": new_filename, "cover_url": eff_cover, "dtime": int(dtime_ts) if dtime_ts is not None else None}
 
-        resp_code = str(edit_resp.get("code", -1))
-        if resp_code != "0":
-            msg = str(edit_resp.get("message") or "")
-            err_code = resp_code if (resp_code in RISK_THROTTLE_CODES or resp_code in AUTH_ERROR_CODES) else classify_error_code(msg)
-            return {
-                "ok": False,
-                "error_code": err_code or resp_code,
-                "is_rate_limit": bool(err_code in RISK_THROTTLE_CODES),
-                "is_auth_error": bool(err_code in AUTH_ERROR_CODES),
-                "error": f"web_edit_code_{resp_code}:{msg[:200]}",
-            }
-        return {
-            "ok": True,
-            "bvid": eff_bvid,
-            "aid": eff_aid,
-            "filename": new_filename,
-            "cover_url": eff_cover,
-            "dtime": int(dtime_ts) if dtime_ts is not None else None,
-        }
-
-    def replace_cover(
-        self,
-        *,
-        bvid: str,
-        cover_path: Path,
-        dtime_ts: int | None = None,
-    ) -> dict[str, Any]:
+    def replace_cover(self, *, bvid: str, cover_path: Path, dtime_ts: int | None = None) -> dict[str, Any]:
         """In-place replace cover via `biliup video upload-cover` + `video edit` preserving video P1 and `dtime`."""
-        eff_bvid = str(bvid or "").strip()
-        if not eff_bvid:
-            return {"ok": False, "error_code": "missing_bvid", "is_rate_limit": False, "is_auth_error": False, "error": "missing_bvid"}
+        if not (eff_bvid := str(bvid or "").strip()):
+            return _err("missing_bvid", "missing_bvid")
+        up_r = self._run(["video", "upload-cover", str(cover_path), "--yes", "--no-interactive", "--json"], timeout=120)
+        if fail := self._check_proc(up_r, up_doc := parse_json_lenient(up_r.stdout), "upload_cover_failed"):
+            return fail
+        if not (new_url := _extract_cover_url(up_doc, up_r.stdout)):
+            return _err("cover_url_missing", "upload_cover_response_missing_url")
+        new_url = f"https:{new_url}" if new_url.startswith("//") else new_url
+        ed_r = self._run(["video", "edit", eff_bvid, "--cover", new_url, *(["--dtime", str(int(dtime_ts))] if dtime_ts is not None else []), "--yes", "--no-interactive", "--json"], timeout=90)
+        if fail := self._check_proc(ed_r, ed_doc := parse_json_lenient(ed_r.stdout), "video_edit_failed"):
+            return fail
+        res_obj = ((ed_doc.get("data") or {}).get("result") or {}) if isinstance(ed_doc.get("data"), dict) else {}
+        if (rc := res_obj.get("code") if isinstance(res_obj, dict) else None) not in (None, 0, "0"):
+            return _err_from_api_code(rc, str(res_obj.get("message") or ""), "video_edit")
+        return {"ok": True, "bvid": eff_bvid, "cover_url": new_url, "dtime": int(dtime_ts) if dtime_ts is not None else None}
 
-        up_r = self._run(
-            ["video", "upload-cover", str(cover_path), "--yes", "--no-interactive", "--json"],
-            timeout=120,
-        )
-        up_doc = parse_json_lenient(up_r.stdout)
-        up_combined = f"{up_r.stdout}\n{up_r.stderr}"
-        up_err_code = classify_error_code(up_combined)
-        if up_r.returncode != 0 or up_doc.get("success") is False:
-            return {
-                "ok": False,
-                "rc": up_r.returncode,
-                "error_code": up_err_code or "upload_cover_failed",
-                "is_rate_limit": bool(up_err_code in RISK_THROTTLE_CODES),
-                "is_auth_error": bool(up_err_code in AUTH_ERROR_CODES),
-                "error": strip_ansi(up_r.stderr or up_r.stdout)[-400:],
-            }
-
-        new_cover_url = _extract_cover_url(up_doc, up_r.stdout)
-        if not new_cover_url:
-            return {
-                "ok": False,
-                "error_code": "cover_url_missing",
-                "is_rate_limit": False,
-                "is_auth_error": False,
-                "error": "upload_cover_response_missing_url",
-            }
-        if new_cover_url.startswith("//"):
-            new_cover_url = "https:" + new_cover_url
-
-        edit_args = ["video", "edit", eff_bvid, "--cover", new_cover_url]
-        if dtime_ts is not None:
-            edit_args.extend(["--dtime", str(int(dtime_ts))])
-        edit_args.extend(["--yes", "--no-interactive", "--json"])
-        ed_r = self._run(edit_args, timeout=90)
-        ed_doc = parse_json_lenient(ed_r.stdout)
-        ed_combined = f"{ed_r.stdout}\n{ed_r.stderr}"
-        ed_err_code = classify_error_code(ed_combined)
-        if ed_r.returncode != 0 or ed_doc.get("success") is False:
-            return {
-                "ok": False,
-                "rc": ed_r.returncode,
-                "error_code": ed_err_code or "video_edit_failed",
-                "is_rate_limit": bool(ed_err_code in RISK_THROTTLE_CODES),
-                "is_auth_error": bool(ed_err_code in AUTH_ERROR_CODES),
-                "error": strip_ansi(ed_r.stderr or ed_r.stdout)[-400:],
-            }
-
-        data_obj = ed_doc.get("data") if isinstance(ed_doc.get("data"), dict) else {}
-        res_obj = data_obj.get("result") if isinstance(data_obj.get("result"), dict) else {}
-        res_code_raw = res_obj.get("code")
-        if res_code_raw not in (None, 0, "0"):
-            resp_code = str(res_code_raw)
-            msg = str(res_obj.get("message") or "")
-            err_code = resp_code if (resp_code in RISK_THROTTLE_CODES or resp_code in AUTH_ERROR_CODES) else classify_error_code(msg)
-            return {
-                "ok": False,
-                "error_code": err_code or resp_code,
-                "is_rate_limit": bool(err_code in RISK_THROTTLE_CODES),
-                "is_auth_error": bool(err_code in AUTH_ERROR_CODES),
-                "error": f"video_edit_code_{resp_code}:{msg[:200]}",
-            }
-        return {
-            "ok": True,
-            "bvid": eff_bvid,
-            "cover_url": new_cover_url,
-            "dtime": int(dtime_ts) if dtime_ts is not None else None,
-        }
-
-    def pin_comment(
-        self,
-        *,
-        bvid: str,
-        comment_text: str,
-        existing_rpid: str | None = None,
-        on_rpid_created: Any = None,
-    ) -> dict[str, Any]:
+    def pin_comment(self, *, bvid: str, comment_text: str, existing_rpid: str | None = None, on_rpid_created: Any = None) -> dict[str, Any]:
         """Idempotently post (if needed) and pin a source comment without duplicate reposts."""
         rpid = str(existing_rpid or "").strip()
         reused = bool(rpid)
         if not rpid:
-            add_r = self._run(
-                ["comment", "add", bvid, comment_text, "--yes", "--no-interactive", "--json"],
-                timeout=30,
-            )
+            add_r = self._run(["comment", "add", bvid, comment_text, "--yes", "--no-interactive", "--json"], timeout=30)
             add_doc = parse_json_lenient(add_r.stdout)
-            rpid = extract_rpid(add_doc, add_r.stdout) if add_r.returncode == 0 and add_doc.get("success") is not False else ""
-            if add_r.returncode != 0 or add_doc.get("success") is False or not rpid:
-                err_msg = (
-                    str(add_doc.get("error") or add_doc.get("message") or "").strip()
-                    or strip_ansi(add_r.stdout or add_r.stderr).strip()
-                )[:240]
-                return {"ok": False, "retryable": True, "status": "pending_post_audit", "bvid": bvid, "error": err_msg}
+            rpid = extract_rpid(add_doc, add_r.stdout) if _proc_ok(add_r, add_doc) else ""
+            if not _proc_ok(add_r, add_doc) or not rpid:
+                return {"ok": False, "retryable": True, "status": "pending_post_audit", "bvid": bvid, "error": (str(add_doc.get("error") or add_doc.get("message") or "").strip() or strip_ansi(add_r.stdout or add_r.stderr).strip())[:240]}
             if callable(on_rpid_created):
                 on_rpid_created(rpid)
             if self.pin_initial_delay_sec > 0:
                 time.sleep(self.pin_initial_delay_sec)
-
-        pinned = False
-        last_err = ""
+        pinned, last_err = False, ""
         for attempt in range(max(1, self.pin_max_attempts)):
-            if attempt > 0 and self.pin_retry_delay_sec > 0:
+            if attempt and self.pin_retry_delay_sec > 0:
                 time.sleep(self.pin_retry_delay_sec)
-            top_r = self._run(
-                ["comment", "top", bvid, rpid, "--yes", "--no-interactive", "--json"],
-                timeout=30,
-            )
-            top_doc = parse_json_lenient(top_r.stdout)
-            if top_r.returncode == 0 and top_doc.get("success") is not False:
-                pinned = True
-                last_err = ""
+            top_r = self._run(["comment", "top", bvid, rpid, "--yes", "--no-interactive", "--json"], timeout=30)
+            if _proc_ok(top_r, top_doc := parse_json_lenient(top_r.stdout)):
+                pinned, last_err = True, ""
                 break
-            err_field = top_doc.get("error")
-            if isinstance(err_field, dict):
-                err_text = json.dumps(err_field, ensure_ascii=False)
-            else:
-                err_text = str(err_field or top_doc.get("message") or "").strip()
-            last_err = (err_text or strip_ansi(top_r.stdout or top_r.stderr).strip())[:240]
-
-        return {
-            "ok": True,
-            "bvid": bvid,
-            "rpid": rpid,
-            "pinned": pinned,
-            "status": "pinned" if pinned else "posted_unpinned",
-            "reused_existing_rpid": reused,
-            **({"error": last_err} if last_err and not pinned else {}),
-        }
+            ef = top_doc.get("error")
+            last_err = ((json.dumps(ef, ensure_ascii=False) if isinstance(ef, dict) else str(ef or top_doc.get("message") or "").strip()) or strip_ansi(top_r.stdout or top_r.stderr).strip())[:240]
+        return {"ok": True, "bvid": bvid, "rpid": rpid, "pinned": pinned, "status": "pinned" if pinned else "posted_unpinned", "reused_existing_rpid": reused, **({"error": last_err} if last_err and not pinned else {})}
 
     def fetch_analytics_overview(self) -> dict[str, Any]:
         r = self._run(["analytics", "overview", "--json"], timeout=30)
-        doc = parse_json_lenient(r.stdout)
-        return {"ok": r.returncode == 0 and doc.get("success") is not False, "overview": doc}
+        return {"ok": _proc_ok(r, doc := parse_json_lenient(r.stdout)), "overview": doc}
 
     def list_comments(self, bvid: str) -> dict[str, Any]:
         r = self._run(["comment", "list", bvid, "--json"], timeout=30)
-        doc = parse_json_lenient(r.stdout)
-        return {"ok": r.returncode == 0 and doc.get("success") is not False, "data": doc.get("data") or {}}
+        return {"ok": _proc_ok(r, doc := parse_json_lenient(r.stdout)), "data": doc.get("data") or {}}
